@@ -82,7 +82,10 @@ UPLOAD_STALE_SEC = 6 * 3600   # 沒動靜的半成品上傳多久後清掉
 #   2 = 人物同步（/api/manage/albums/{slug}/face-tags；只有名字和照片清單，舊版 app 用）
 #   3 = 人臉分群完整同步（/api/manage/faces；人物、每張臉、人臉向量）
 #   4 = 上傳的中文相簿名、標籤、署名走 X-Culldrop-*-Encoded（iOS 送 header 遇到中文會從那個字切掉）
-SERVER_API = 4
+#   5 = 修容收身體的元件（每張臉多一份 body，元件多了 "c"、"e" 兩種）和沿線推（"l"：一條折線，臉的輪廓類滑桿用它）；
+#       返圖頁的 retouch.js 匯出 CulldropRetouch.engine，app 在看不見的網頁裡載入它，用同一套模型找臉、骨架、脖子、身體皮膚
+#       （engine 的照片 id 給 data: 開頭的網址就直接用那張圖，手機上還沒上傳的照片也能找）。app 的修容畫面要靠這幾樣
+SERVER_API = 5
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 SLUG_RE = re.compile(r"^[\w.\-]{1,100}$")
@@ -1201,7 +1204,14 @@ def manage_album(slug: str, request: Request, authorization: Optional[str] = Hea
     with db() as con:
         a = album_by_slug(con, slug)
         rows = con.execute(f"SELECT * FROM photos WHERE album_id=? {ORDER}", (a["id"],)).fetchall()
-        return {**album_json(con, a), "photos": [photo_json(r) for r in rows], "cameras": camera_names(con)}
+        heads = retouch_active(con, a["id"])
+        photos = [photo_json(r) for r in rows]
+        for p in photos:
+            if p["id"] in heads:
+                p["retouch"] = heads[p["id"]]      # 修過：app 和返圖頁一樣改顯示 /media/<key>/retouch/<這筆>/…
+        # retouch：這台有沒有開修容（和 /api/share 同一個格式；app 用它決定要不要出現「修容」）
+        return {**album_json(con, a), "photos": photos, "cameras": camera_names(con),
+                "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_VERSION}"} if RETOUCH else None}
 
 
 @app.patch("/api/manage/albums/{slug}")
@@ -1742,7 +1752,7 @@ RETOUCH_VENDOR = {
     "face_landmarker.task": (f"{_MODELS}/face_landmarker/face_landmarker/float16/1/face_landmarker.task", "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff", "application/octet-stream"),
     "blaze_face_short_range.tflite": (f"{_MODELS}/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite", "b4578f35940bf5a1a655214a1cce5cab13eba73c1297cd78e1a04c2380b0152f", "application/octet-stream"),
     # 人像分割（哪裡是身體的皮膚）：身體膚色用。16MB，瀏覽器要用到身體的滑桿才會來拿
-    # 人體骨架（肩膀在哪）：定出脖子的位置。9MB，調脖子才會來拿
+    # 人體骨架（肩膀、手肘、髖、膝在哪）：定出脖子的位置，以及身體那一組滑桿要動哪裡。9MB，調脖子或身體才會來拿
     "pose_landmarker_full.task": (f"{_MODELS}/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task", "5134a3aad27a58b93da0088d431f366da362b44e3ccfbe3462b3827a839011b1", "application/octet-stream"),
     "selfie_multiclass_256x256.tflite": (f"{_MODELS}/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite", "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0", "application/octet-stream"),
 }

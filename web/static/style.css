@@ -105,8 +105,9 @@ body.rt-open { overflow: hidden; }
 .rt-chip.rt-add { background: none; border: 1px dashed var(--line); color: var(--ink-soft); }
 .rt-chip.rt-add.on { background: none; border-color: var(--brand); color: var(--ink); }
 .rt-chip:disabled { opacity: 0.4; cursor: default; }
-.rt-tabs { display: flex; flex: none; padding: 0 8px; border-bottom: 1px solid var(--line); }
-.rt-tabs button { position: relative; flex: 1; padding: 11px 0 9px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--ink-soft); font: inherit; font-size: 13px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.rt-tabs { display: flex; flex: none; padding: 0 8px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+.rt-tabs::-webkit-scrollbar { display: none; }
+.rt-tabs button { position: relative; flex: 1 0 auto; padding: 11px 6px 9px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--ink-soft); font: inherit; font-size: 13px; font-weight: 600; white-space: nowrap; cursor: pointer; }
 .rt-tabs button.on { color: var(--ink); border-bottom-color: var(--ink); }
 .rt-tabs em { position: absolute; top: 3px; right: 0; min-width: 12px; color: var(--star); font-size: 10px; font-style: normal; font-weight: 600; }
 .rt-hint { margin: 0; padding: 10px 14px 0; color: var(--ink-soft); font-size: 13px; line-height: 1.5; }
@@ -114,13 +115,22 @@ body.rt-open { overflow: hidden; }
 .rt-pane { flex: 1; overflow-y: auto; padding: 8px 14px 14px; min-height: 0; }
 .rt-group { display: flex; flex-direction: column; gap: 2px; }
 .rt-group .rt-hint { padding: 6px 0 0; }
-.rt-slider { display: grid; grid-template-columns: 84px 1fr 34px 26px; align-items: center; gap: 8px; min-height: 40px; }
-.rt-slider-name { color: var(--chip-ink); font-size: 13px; line-height: 1.25; }
-.rt-slider input { width: 100%; min-width: 0; accent-color: var(--ink); }
-.rt-slider-val { color: var(--ink-soft); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
+/* 滑桿：名稱在左上、數值在右上，滑桿自己佔一整列（能滑的距離是整個面板的寬度） */
+.rt-slider { display: grid; grid-template-columns: 1fr auto auto; grid-template-areas: "name val zero" "bar bar bar"; align-items: center; column-gap: 8px; padding: 7px 0 3px; }
+.rt-slider-name { grid-area: name; color: var(--chip-ink); font-size: 14px; line-height: 24px; }
+.rt-slider-val { grid-area: val; color: var(--ink-soft); font-size: 14px; text-align: right; font-variant-numeric: tabular-nums; }
 .rt-slider-val.set { color: var(--ink); font-weight: 600; }
-.rt-zero { width: 26px; height: 26px; padding: 0; border: 0; border-radius: 50%; background: var(--chip); color: var(--chip-ink); font-size: 14px; line-height: 1; cursor: pointer; }
-.rt-zero.off { visibility: hidden; }
+.rt-zero { grid-area: zero; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 50%; background: var(--chip); color: var(--chip-ink); font-size: 13px; line-height: 1; cursor: pointer; }
+.rt-zero.off { display: none; }
+/* --p 是圓鈕左邊那一段佔軌道的比例（retouch.js 的 fill() 設的）：左邊亮、右邊暗 */
+.rt-slider input { grid-area: bar; width: 100%; min-width: 0; height: 30px; margin: 0; padding: 0; -webkit-appearance: none; appearance: none; background: none; cursor: pointer; --p: 50%; }
+.rt-slider input::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: linear-gradient(to right, #9E9EA6 var(--p), #33333A var(--p)); }
+.rt-slider input::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px; margin-top: -9.5px; border: 2px solid #212126; border-radius: 50%; background: #A1A1A8; }
+.rt-slider input::-moz-range-track { height: 3px; border-radius: 2px; background: #33333A; }
+.rt-slider input::-moz-range-progress { height: 3px; border-radius: 2px; background: #9E9EA6; }
+.rt-slider input::-moz-range-thumb { width: 18px; height: 18px; border: 2px solid #212126; border-radius: 50%; background: #A1A1A8; }
+.rt-slider input:disabled { opacity: 0.35; cursor: default; }
+.rt-slider input:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 6px; }
 .rt-presets { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 0 6px; }
 .rt-foot { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: auto; padding: 12px 14px; border-top: 1px solid var(--line); flex: none; }
 .rt-foot input, .rt-dialog-box input { width: 100%; min-width: 0; padding: 8px 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); color: var(--ink); font: inherit; font-size: 14px; }
@@ -165,8 +175,8 @@ body.rt-open { overflow: hidden; }
   .rt-menu { top: 56px; right: 8px; }
   .rt-facebar { flex-wrap: nowrap; overflow-x: auto; padding: 10px 12px 8px; scrollbar-width: none; }
   .rt-facebar::-webkit-scrollbar { display: none; }
-  .rt-slider { min-height: 44px; }
-  .rt-zero { width: 30px; height: 30px; }
+  .rt-slider input { height: 34px; }
+  .rt-zero { width: 28px; height: 28px; }
   .rt-status { max-width: calc(100% - 150px); }
   .lb-bar { gap: 10px; padding: 0 12px; }
   .lb-bar #lb-info { display: none; }

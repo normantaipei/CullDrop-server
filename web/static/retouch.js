@@ -4,21 +4,25 @@
 // 座標：照片寬 = 1 的等比座標（x ∈ [0, 1]、y ∈ [0, 高 / 寬]）。元件格式與公式見 server/app/retouch.py，兩邊要一起改。
 (() => {
   // [組名, [[滑桿名, 標籤, 最小值], …]]；一組是面板上的一個分頁。正的方向就是標籤說的方向，最小值 0 的只能往一邊調。
-  // 臉型到嘴巴這幾組是搬動內容（buildPrims）；皮膚、膚色、妝感是改顏色（buildLook）
+  // 臉型到嘴巴這幾組是搬動內容（buildPrims）；皮膚、膚色、妝感是改顏色（buildLook）；身體也是搬動內容，但位置看骨架（buildBody）
   const GROUPS = [
     ["臉型", [["face", "臉部大小", -100], ["slim", "瘦臉", -100], ["vface", "V 臉", -100], ["cheek", "收顴骨", -100], ["jaw", "收下顎", -100], ["chin", "下巴長度", -100],
-      ["chinW", "下巴寬度", -100], ["temple", "太陽穴", -100], ["forehead", "額頭高度", -100], ["head", "頭部大小", -100], ["neck", "瘦脖子", -100]]],
+      ["chinW", "下巴寬度", -100], ["temple", "太陽穴", -100], ["forehead", "額頭高度", -100], ["foreheadW", "額頭寬度", -100], ["head", "頭部大小", -100], ["neck", "瘦脖子", -100]]],
     ["眼眉", [["eye", "眼睛大小", -100], ["eyeH", "眼睛高度", -100], ["eyeW", "眼睛寬度", -100], ["eyeGap", "眼距", -100],
       ["eyePos", "眼睛位置", -100], ["eyeTilt", "眼尾上揚", -100], ["browH", "眉毛高度", -100]]],
     ["鼻子", [["noseSize", "鼻子大小", -100], ["nose", "瘦鼻翼", -100], ["bridge", "瘦鼻樑", -100], ["noseLen", "鼻子長度", -100], ["noseTip", "鼻尖上提", -100]]],
     ["嘴巴", [["mouth", "嘴巴大小", -100], ["mouthW", "嘴巴寬度", -100], ["lipUp", "上唇厚度", -100], ["lipLow", "下唇厚度", -100],
-      ["philtrum", "人中長度", -100], ["smile", "嘴角上揚", -100]]],
+      ["philtrum", "人中長度", -100], ["philtrumW", "人中寬度", -100], ["smile", "嘴角上揚", -100]]],
     ["皮膚", [["smooth", "磨皮", 0], ["blemish", "去瑕疵", 0], ["even", "均勻膚色", 0], ["shine", "去油光", 0], ["darkCircle", "淡化黑眼圈", 0], ["fold", "淡化法令紋", 0]]],
     ["膚色", [["whiten", "美白", -100], ["warm", "冷暖", -100], ["rosy", "紅潤", -100], ["bodyMatch", "身體膚色統一", 0], ["bodyWhiten", "身體美白", -100]]],
     ["妝感", [["eyeBright", "亮眼", 0], ["teeth", "美牙", 0], ["lip", "唇色", -100], ["blush", "腮紅", 0]]],
+    ["身體", [["bodySlim", "瘦身", -100], ["shoulder", "肩膀寬度", -100], ["arm", "瘦手臂", -100], ["bust", "胸部大小", -100], ["waist", "瘦腰", -100],
+      ["hip", "臀部大小", -100], ["thigh", "瘦大腿", -100], ["calf", "瘦小腿", -100], ["legLen", "腿長", -100]]],
   ];
   const SLIDERS = GROUPS.flatMap((g) => g[1]);
   const BODY_SLIDERS = ["bodyMatch", "bodyWhiten"];      // 要先知道哪裡是身體的皮膚才能用的
+  const SHAPE_TAB = GROUPS.findIndex((g) => g[0] === "身體") + 1;      // 身體那一頁是第幾個分頁（第 0 頁是一鍵美顏）
+  const SHAPE_SLIDERS = GROUPS[SHAPE_TAB - 1][1].map((item) => item[0]);      // 要先找到骨架才能用的
   // 一鍵美顏：[名字, 滑桿值]。套用時整組換掉這張臉的數值，再用「強度」等比例加減
   const PRESETS = [
     ["自然", { smooth: 30, blemish: 30, even: 20, darkCircle: 30, eyeBright: 20, slim: 10 }],
@@ -31,6 +35,7 @@
   const stored = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) || fallback; } catch { return fallback; } };
   const store = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} };
   const GRID = 40;            // 每張臉的預覽格子數
+  const GRID_BODY = 72;       // 身體的範圍大，格子多切一點
   const POLL_MS = 8000;       // 多久看一次別人有沒有存新的
   const NAME_KEY = "culldrop.retouch.name";
 
@@ -43,6 +48,22 @@
   const r6 = (v) => Math.round(v * 1e6) / 1e6;
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
+  /** 臉的中線：給一個點，回傳它在中線的哪一側（1 = 照片右邊那一側，-1 = 左邊）。
+   *  「往內 / 往外」要相對於這條線：轉頭的時候鼻子、嘴、下巴不在兩眼中點的正下方，拿兩眼中點當準的話，
+   *  靠近中線的點（鼻翼、嘴角）會被當成在另一側，往反方向推。中線取 額頭 → 兩眼中點 → 鼻底 → 上唇 → 下巴，中間用直線連。 */
+  function sideOf(lm, eyeMid, u, v) {
+    const local = (p) => { const d = sub(p, eyeMid); return [dot(d, u), dot(d, v)]; };      // [沿兩眼連線, 沿臉的縱向]
+    const spine = [lm[10], eyeMid, lm[2], lm[0], lm[152]].map(local);
+    const midAt = (b) => {
+      for (let i = 0; i + 1 < spine.length; i++) {
+        const [a0, b0] = spine[i], [a1, b1] = spine[i + 1];
+        if (b1 !== b0 && (b - b0) * (b - b1) <= 0) return a0 + (a1 - a0) * (b - b0) / (b1 - b0);
+      }
+      return b < spine[0][1] ? spine[0][0] : spine[spine.length - 1][0];      // 比額頭高、比下巴低：照最近的那一端
+    };
+    return (p) => { const [a, b] = local(p); return a > midAt(b) ? 1 : -1; };
+  }
+
   // ---------- 滑桿 → 變形元件 ----------
   // lm 是 MediaPipe 的 478 個特徵點（等比座標）。左右是照片上的左右。
   /** neck：analyseNeck() 找到的脖子（沒有就用估的） */
@@ -54,35 +75,86 @@
     let v = [-u[1], u[0]];                                 // 垂直兩眼連線、往下巴
     if (dot(v, sub(P(152), eyeMid)) < 0) v = [-v[0], -v[1]];
     const s = dist(P(234), P(454));                        // 臉寬
-    const inward = (p) => (dot(sub(p, eyeMid), u) > 0 ? [-u[0], -u[1]] : u);
+    const sideAt = sideOf(lm, eyeMid, u, v);
+    const inward = (p) => (sideAt(p) > 0 ? [-u[0], -u[1]] : u);
     const outward = (p) => { const d = inward(p); return [-d[0], -d[1]]; };
+    const top = P(10), chin = P(152), tall = Math.max(dist(top, chin), s), up = [-v[0], -v[1]];
+    const lerp = (p, q, t) => [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+    const along = (p, d, len) => [p[0] + d[0] * len, p[1] + d[1] * len];
     const move = (c, r, d, len) => { if (len) out.push(["m", r6(c[0]), r6(c[1]), r6(r), r6(d[0] * len), r6(d[1] * len)]); };
     const scale = (c, rx, ry, k) => { if (k) out.push(["s", r6(c[0]), r6(c[1]), r6(u[0]), r6(u[1]), r6(rx), r6(ry), r6(k)]); };
+    /** 夾：以 a→b 為軸，兩側 r 以內的內容往軸靠（k < 0）或推開；寬度、粗細類的用它，軸放在中線上 */
+    const pinch = (a, b, r, k, ea, eb) => { if (k && dist(a, b) > 1e-3) out.push(["c", r6(a[0]), r6(a[1]), r6(b[0]), r6(b[1]), r6(r), r6(k), r6(ea), r6(eb)]); };
+    /** 沿線推：pts 是線上的點，dirs、lens 是每個點推的方向和距離。一條邊（輪廓、眼皮、嘴唇的邊）整條一起動，力道沿線一致。
+     *  線的端點只有一半的力道；ext > 0 時兩端各沿線多延長 ext，原本的端點就幾乎是全部（整條都要動的：眉毛、脖子） */
+    const line = (pts, r, dirs, lens, ext) => {
+      if (!lens.some((len) => len)) return;
+      let moves = pts.map((_, i) => [dirs[i][0] * lens[i], dirs[i][1] * lens[i]]);
+      if (ext) {
+        const n = pts.length;
+        pts = [along(pts[0], unit(sub(pts[0], pts[1])), ext), ...pts, along(pts[n - 1], unit(sub(pts[n - 1], pts[n - 2])), ext)];
+        moves = [moves[0], ...moves, moves[n - 1]];
+      }
+      const p = ["l", r6(r)];
+      pts.forEach((q, i) => p.push(r6(q[0]), r6(q[1]), r6(moves[i][0]), r6(moves[i][1])));
+      out.push(p);
+    };
+    // 臉的輪廓，從頭頂往下到下巴尖：A 是照片左邊那一側，B 是右邊
+    const SIDES = [[10, 109, 67, 103, 54, 21, 162, 127, 234, 93, 132, 58, 172, 136, 150, 149, 176, 148, 152], [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152]];
+    // 輪廓這一圈繞的方向（面積的正負）。知道它，沿輪廓走的時候臉的裡面在哪一側就確定了；這裡不看中線：
+    // 下巴尖、頭頂就在中線上，分不出左右，頭轉很多的時候鼻子那條中線還會超出遠側的輪廓
+    const loop = [...SIDES[1], ...SIDES[0].slice(1, -1).reverse()].map(P);
+    let turn = 0;
+    loop.forEach((p, i) => { const q = loop[(i + 1) % loop.length]; turn += p[0] * q[1] - q[0] * p[1]; });
+    /** 輪廓上第 i 個點的法線，朝臉的裡面。flip：這一段是順著那一圈走（1）還是反著走（-1） */
+    const normalIn = (pts, i, flip) => {
+      const t = unit(sub(pts[Math.min(i + 1, pts.length - 1)], pts[Math.max(i - 1, 0)])), k = turn < 0 ? -flip : flip;
+      return [-t[1] * k, t[0] * k];
+    };
+    /** 輪廓的一段（兩側各一條）：從第 from 個點開始、每個點的權重是 weights，垂直輪廓往臉裡面推 len（負的往外） */
+    const contour = (from, weights, r, len) => {
+      if (!len) return;
+      SIDES.forEach((side, n) => {
+        const pts = side.slice(from, from + weights.length).map(P);
+        line(pts, r, pts.map((_, i) => normalIn(pts, i, n ? 1 : -1)), weights.map((w) => w * len));
+      });
+    };
 
-    // 臉的輪廓：從耳朵高度往下到下巴，左右各一排點往中線推
-    for (const i of [93, 132, 58, 172, 323, 361, 288, 397]) move(P(i), 0.30 * s, inward(P(i)), amount("slim") * 0.028 * s);
-    for (const i of [234, 93, 454, 323]) move(P(i), 0.24 * s, inward(P(i)), amount("cheek") * 0.030 * s);
-    for (const i of [172, 136, 150, 397, 365, 379]) move(P(i), 0.22 * s, inward(P(i)), amount("jaw") * 0.030 * s);
+    // 臉的輪廓：內收、外推都是沿著輪廓線、垂直輪廓推，同一段輪廓的力道才會一致（用一個個點推的話，點和點之間會凹凸、靠下巴的地方方向也不對）
+    contour(7, [0.2, 0.65, 1, 1, 1, 1, 0.65, 0.2], 0.30 * s, amount("slim") * 0.075 * s);       // 耳朵高度 → 下顎角
+    contour(6, [0.15, 0.6, 1, 1, 0.6, 0.15], 0.24 * s, amount("cheek") * 0.059 * s);              // 顴骨
+    contour(10, [0.15, 0.6, 1, 1, 1, 0.6, 0.15], 0.22 * s, amount("jaw") * 0.073 * s);           // 下顎角
+    // V 臉：下顎到下巴兩側往裡收，越靠近下巴收越多，下巴尖不動
+    contour(12, [0.15, 0.5, 0.9, 1, 0.75, 0.35, 0], 0.20 * s, amount("vface") * 0.08 * s);
+    contour(14, [0.2, 0.7, 1, 0.8, 0], 0.16 * s, -amount("chinW") * 0.049 * s);                  // 下巴兩側，下巴尖不動
+    contour(4, [0.15, 0.6, 1, 1, 0.6, 0.15], 0.22 * s, -amount("temple") * 0.046 * s);
     move(P(152), 0.30 * s, v, amount("chin") * 0.07 * s);
-    move(P(10), 0.34 * s, [-v[0], -v[1]], amount("forehead") * 0.06 * s);
-    // 頭部大小：以臉的中心整個縮放，範圍蓋到頭髮
-    const top = P(10), chin = P(152), tall = Math.max(dist(top, chin), s), up = [-v[0], -v[1]];
-    // V 臉：下顎到下巴兩側往內、略往上收，越靠近下巴收越多，下巴尖不動
-    for (const [i, w] of [[136, 0.5], [150, 0.9], [149, 1], [176, 0.7], [365, 0.5], [379, 0.9], [378, 1], [400, 0.7]]) {
-      const d = inward(P(i));
-      move(P(i), 0.20 * s, unit([d[0] + up[0] * 0.25, d[1] + up[1] * 0.25]), amount("vface") * 0.032 * s * w);
-    }
-    for (const i of [148, 176, 377, 400]) move(P(i), 0.16 * s, outward(P(i)), amount("chinW") * 0.03 * s);
-    for (const i of [127, 162, 356, 389]) move(P(i), 0.22 * s, outward(P(i)), amount("temple") * 0.025 * s);
-    // 脖子：臉部模型沒有脖子的點。找得到脖子（findNeck）就在它每一側的邊上往裡推；
+    // 額頭高度：髮際那一段弧整條往上
+    const hairline = [54, 103, 67, 109, 10, 338, 297, 332, 284].map(P);
+    line(hairline, 0.34 * s, hairline.map(() => up), [0.25, 0.6, 0.9, 1, 1, 1, 0.9, 0.6, 0.25].map((w) => w * amount("forehead") * 0.063 * s));
+    // 額頭寬度：以中線為軸、沿臉的縱向，把眉毛上緣以上的那一帶往兩側推開（正）或夾窄；眉毛以下不動
+    const browTop = Math.max(...[63, 105, 66, 293, 334, 296].map((i) => dot(sub(P(i), eyeMid), up)));      // 眉毛上緣比兩眼連線高多少
+    const high = dot(sub(top, eyeMid), up);                                                                 // 額頭最上面比兩眼連線高多少
+    pinch(along(top, up, browTop + 0.1 * high - high), along(top, up, 0.3 * high), 0.8 * s, amount("foreheadW") * 0.14, 0.1 * high, 0.3 * high);
+    // 脖子：臉部模型沒有脖子的點。找得到脖子（findNeck）就沿它兩側的邊往裡推；
     // 找不到（還沒找、沒露出來也找不到肩膀）就用下巴往下、臉寬的比例估，頭歪的時候方向取臉的縱向和畫面正下方的中間
     if (neck && amount("neck")) {
-      for (const [x, y, nx, ny, reach] of neck.edges) move([x, y], reach, [nx, ny], amount("neck") * 0.2 * reach);
+      const sides = [];         // 同一側的點（往裡的方向一樣）連成一條線
+      for (const e of neck.edges) {
+        let g = sides.find((list) => list[0][2] * e[2] + list[0][3] * e[3] > 0);
+        if (!g) sides.push(g = []);
+        g.push(e);
+      }
+      for (const g of sides) {
+        if (g.length < 2) { const [x, y, nx, ny, reach] = g[0]; move([x, y], reach, [nx, ny], amount("neck") * 0.2 * reach); continue; }
+        const r = g.reduce((sum, e) => sum + e[4], 0) / g.length;
+        line(g.map((e) => [e[0], e[1]]), r, g.map((e) => [e[2], e[3]]), g.map((e) => amount("neck") * 0.22 * e[4]), 0.5 * r);
+      }
     } else {
       const down = v[1] > 0 ? unit([v[0], v[1] + 1]) : v;
-      for (const depth of [0.2, 0.4]) for (const side of [-1, 1]) {
-        move([chin[0] + down[0] * depth * tall + u[0] * side * 0.34 * s, chin[1] + down[1] * depth * tall + u[1] * side * 0.34 * s],
-          0.30 * s, [-u[0] * side, -u[1] * side], amount("neck") * 0.035 * s);
+      for (const side of [-1, 1]) {
+        const a = along(along(chin, down, 0.08 * tall), u, side * 0.34 * s), b = along(along(chin, down, 0.52 * tall), u, side * 0.34 * s), d = [-u[0] * side, -u[1] * side];
+        line([a, b], 0.30 * s, [d, d], [amount("neck") * 0.051 * s, amount("neck") * 0.051 * s]);
       }
     }
     // 臉部大小：只縮放臉的範圍（頭部大小會連頭髮一起）
@@ -95,29 +167,43 @@
       move(c, 1.1 * w, outward(c), amount("eyeGap") * 0.10 * w);
       move(c, 1.2 * w, up, amount("eyePos") * 0.08 * w);
     }
-    // 眼睛的細項：[外眼角, 內眼角, 上眼皮, 下眼皮, 眉毛中段]
-    for (const [outer, inner, upper, lower, brow] of [[33, 133, 159, 145, 105], [263, 362, 386, 374, 334]]) {
+    // 眼睛的細項：[外眼角, 內眼角]
+    for (const [outer, inner] of [[33, 133], [263, 362]]) {
       const w = dist(P(outer), P(inner));
-      move(P(upper), 0.5 * w, up, amount("eyeH") * 0.07 * w);
-      move(P(lower), 0.5 * w, v, amount("eyeH") * 0.05 * w);
       move(P(outer), 0.45 * w, outward(P(outer)), amount("eyeW") * 0.08 * w);
       move(P(inner), 0.40 * w, inward(P(inner)), amount("eyeW") * 0.04 * w);
       move(P(outer), 0.5 * w, up, amount("eyeTilt") * 0.08 * w);
-      move(P(brow), 0.9 * w, up, amount("browH") * 0.08 * w);
+    }
+    // 眼睛高度：上眼皮整條往上、下眼皮整條往下，眼角不動。[外眼角, 上眼皮三點…, 內眼角]、[外眼角, 下眼皮三點…, 內眼角]
+    for (const [upper, lower] of [[[33, 161, 159, 157, 133], [33, 163, 145, 154, 133]], [[263, 388, 386, 384, 362], [263, 390, 374, 381, 362]]]) {
+      const w = dist(P(upper[0]), P(upper[4])), lid = [0, 0.75, 1, 0.75, 0];
+      line(upper.map(P), 0.45 * w, upper.map(() => up), lid.map((k) => k * amount("eyeH") * 0.08 * w));
+      line(lower.map(P), 0.45 * w, lower.map(() => v), lid.map((k) => k * amount("eyeH") * 0.057 * w));
+    }
+    // 眉毛高度：沿眉毛的中線整條一起動。[上緣外 → 內]、[下緣外 → 內]、外眼角、內眼角
+    for (const [upper, lower, outer, inner] of [[[70, 63, 105, 66, 107], [46, 53, 52, 65, 55], 33, 133], [[300, 293, 334, 296, 336], [276, 283, 282, 295, 285], 263, 362]]) {
+      const w = dist(P(outer), P(inner)), pts = upper.map((i, n) => mid(P(i), P(lower[n])));
+      line(pts, 0.8 * w, pts.map(() => up), pts.map(() => amount("browH") * 0.095 * w), 0.4 * w);
     }
     // 鼻翼
     const noseW = dist(P(64), P(294));
     for (const i of [64, 294]) move(P(i), 0.6 * noseW, inward(P(i)), amount("nose") * 0.14 * noseW);
     move(P(2), 0.8 * noseW, v, amount("noseLen") * 0.12 * noseW);
     scale(P(4), 0.95 * noseW, 1.1 * noseW, amount("noseSize") * 0.18);
-    for (const side of [-1, 1]) move([P(197)[0] + u[0] * side * 0.22 * noseW, P(197)[1] + u[1] * side * 0.22 * noseW], 0.4 * noseW, [-u[0] * side, -u[1] * side], amount("bridge") * 0.06 * noseW);
+    // 瘦鼻樑：以鼻樑為軸往中間夾，從兩眼之間到鼻樑下段，鼻尖不動
+    pinch(lerp(P(197), P(4), -0.6), lerp(P(197), P(4), 0.5), 0.6 * noseW, -amount("bridge") * 0.44, 0.3 * noseW, 0.3 * noseW);
     move(P(1), 0.45 * noseW, up, amount("noseTip") * 0.08 * noseW);
     // 嘴
     const mouthW = dist(P(61), P(291));
     scale(mid(P(61), P(291)), 0.85 * mouthW, 0.6 * mouthW, amount("mouth") * 0.20);
     move(mid(P(61), P(291)), 0.9 * mouthW, v, amount("philtrum") * 0.08 * mouthW);
-    move(P(0), 0.32 * mouthW, up, amount("lipUp") * 0.06 * mouthW);
-    move(P(17), 0.35 * mouthW, v, amount("lipLow") * 0.07 * mouthW);
+    // 人中寬度：以中線（鼻底 → 上唇頂）為軸往兩側推開（正）或夾窄，鼻底不動
+    const philtrum = dist(P(2), P(0));
+    pinch(lerp(P(2), P(0), 0.2), P(0), 0.45 * noseW, amount("philtrumW") * 0.4, 0.2 * philtrum, 0.25 * philtrum);
+    // 嘴唇厚度：上唇的上緣整條往上、下唇的下緣整條往下，嘴角不動
+    const lipEdge = [0, 0.6, 0.95, 1, 0.95, 0.6, 0], upperLip = [61, 40, 37, 0, 267, 270, 291].map(P), lowerLip = [61, 91, 84, 17, 314, 321, 291].map(P);
+    line(upperLip, 0.32 * mouthW, upperLip.map(() => up), lipEdge.map((k) => k * amount("lipUp") * 0.061 * mouthW));
+    line(lowerLip, 0.35 * mouthW, lowerLip.map(() => v), lipEdge.map((k) => k * amount("lipLow") * 0.078 * mouthW));
     for (const i of [61, 291]) move(P(i), 0.45 * mouthW, outward(P(i)), amount("mouthW") * 0.09 * mouthW);
     for (const i of [61, 291]) {
       const o = outward(P(i));
@@ -125,16 +211,115 @@
     }
     // 伺服器只收臉附近的元件（位置、半徑、推的距離都有上限）；這裡先收進範圍，免得臉的比例特殊時整筆存不進去
     const bb = boxOf(lm), bw = bb[2] - bb[0], bh = bb[3] - bb[1], reach = Math.min(0.5, Math.max(bw, bh));
-    for (const p of out) {
-      p[1] = r6(clamp(p[1], bb[0] - 0.48 * bw, bb[2] + 0.48 * bw)); p[2] = r6(clamp(p[2], bb[1] - 0.48 * bh, bb[3] + 0.98 * bh));
+    const fx = (x) => r6(clamp(x, bb[0] - 0.48 * bw, bb[2] + 0.48 * bw)), fy = (y) => r6(clamp(y, bb[1] - 0.48 * bh, bb[3] + 0.98 * bh));
+    const short = (r) => r6(Math.min(r, reach));
+    return out.filter((p) => {
+      if (p[0] === "l") {
+        p[1] = short(p[1]);
+        let length = 0;
+        for (let i = 2; i < p.length; i += 4) {
+          p[i] = fx(p[i]); p[i + 1] = fy(p[i + 1]);
+          const len = Math.hypot(p[i + 2], p[i + 3]), max = 0.49 * p[1];
+          if (len > max) { p[i + 2] = r6(p[i + 2] * max / len); p[i + 3] = r6(p[i + 3] * max / len); }
+          if (i > 2) length += Math.hypot(p[i] - p[i - 4], p[i + 1] - p[i - 3]);
+        }
+        return length > 1e-3;
+      }
+      p[1] = fx(p[1]); p[2] = fy(p[2]);
       if (p[0] === "m") {
-        p[3] = r6(Math.min(p[3], reach));
+        p[3] = short(p[3]);
         const len = Math.hypot(p[4], p[5]), max = 0.49 * p[3];
         if (len > max) { p[4] = r6(p[4] * max / len); p[5] = r6(p[5] * max / len); }
-      } else { p[5] = r6(Math.min(p[5], reach)); p[6] = r6(Math.min(p[6], reach)); }
+      } else if (p[0] === "c") {
+        p[3] = fx(p[3]); p[4] = fy(p[4]); p[5] = short(p[5]); p[7] = short(p[7]); p[8] = short(p[8]);
+        return Math.hypot(p[3] - p[1], p[4] - p[2]) > 1e-3;
+      } else { p[5] = short(p[5]); p[6] = short(p[6]); }
+      return true;
+    });
+  }
+
+  // ---------- 滑桿 → 身體的變形元件 ----------
+  // pose 是 bodyOf() 找到的骨架：MediaPipe Pose 的 33 個關節，[x, y, 看得到的程度]（等比座標）。左右是這個人自己的左右。
+  // 身體沒有輪廓的特徵點，所以不去推邊緣，改用「夾」：以骨頭為軸，把軸兩側的內容往軸靠（元件 "c"），不用知道邊緣在哪也不會改長度。
+  // 看不到的部位（腿在畫面外、手被擋住）不出元件，那一條滑桿就沒有效果。
+  const POSE = { shoulders: [11, 12], elbows: [13, 14], wrists: [15, 16], hips: [23, 24], knees: [25, 26], ankles: [27, 28] };
+  const lerp = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
+  /** asp = 照片的高 / 寬（伺服器只收照片範圍內、這個人附近的元件，超出去的這裡先丟掉） */
+  function buildBody(lm, params, pose, asp) {
+    const out = [];
+    if (!pose) return out;
+    const amount = (k) => clamp(params[k] || 0, -100, 100) / 100;
+    const J = (i) => (pose[i] && pose[i][2] >= 0.5 ? pose[i] : null);
+    const fw = dist(lm[234], lm[454]);
+    const bb = boxOf(lm), reach = Math.max(bb[2] - bb[0], bb[3] - bb[1]), far = 12 * reach, maxR = Math.min(1, 6 * reach);
+    const ok = (p) => p[0] >= Math.max(-0.5, bb[0] - far) && p[0] <= Math.min(1.5, bb[2] + far) && p[1] >= Math.max(-0.5, bb[1] - far) && p[1] <= Math.min(asp + 0.5, bb[3] + far);
+    const size = (v) => clamp(v, 1e-4, maxR);
+    const pinch = (a, b, r, k, ea, eb) => {
+      if (k && dist(a, b) > 1e-3 && ok(a) && ok(b)) out.push(["c", r6(a[0]), r6(a[1]), r6(b[0]), r6(b[1]), r6(size(r)), r6(clamp(k, -0.5, 0.5)), r6(size(ea)), r6(size(eb))]);
+    };
+    const [sA, sB] = POSE.shoulders.map(J);
+    // 軀幹：兩肩中點 → 兩髖中點。半身照看不到髖：模型還是會猜一個位置，不太可信的時候改用肩寬往下估
+    let torso = null;
+    if (sA && sB) {
+      const top = mid(sA, sB), width = Math.max(dist(sA, sB), 1.5 * fw);        // 側身時兩肩疊在一起：寬度至少一個半臉寬
+      const hips = POSE.hips.map((i) => (pose[i] && pose[i][2] >= 0.2 ? pose[i] : null));
+      let bottom = hips[0] && hips[1] ? mid(hips[0], hips[1]) : null;
+      if (!bottom || dist(top, bottom) < 0.6 * width) {
+        const across = unit(sub(sB, sA)), eyes = mid(mid(lm[33], lm[133]), mid(lm[362], lm[263]));
+        let down = [-across[1], across[0]];
+        if (dot(down, sub(eyes, top)) > 0) down = [-down[0], -down[1]];           // 往遠離頭的方向
+        bottom = [top[0] + down[0] * 1.45 * width, top[1] + down[1] * 1.45 * width];
+      }
+      torso = { top, bottom, width, length: dist(top, bottom), axis: unit(sub(bottom, top)) };
+    }
+    if (torso) {
+      const { top, bottom, width, length, axis } = torso, at = (k) => lerp(top, bottom, k);
+      pinch(at(0.15), at(1.05), 0.8 * width, -0.22 * amount("bodySlim"), 0.2 * length, 0.25 * length);
+      // 腰：軀幹六成的高度最細，往上往下漸漸沒有
+      pinch(at(0.48), at(0.76), 0.72 * width, -0.3 * amount("waist"), 0.16 * length, 0.16 * length);
+      pinch(at(0.88), at(1.22), 0.95 * width, 0.2 * amount("hip"), 0.14 * length, 0.14 * length);
+      // 肩膀：兩個肩頭沿肩線往外（正）或往內
+      for (const s of [sA, sB]) {
+        const outward = unit(sub(s, top)), len = amount("shoulder") * 0.05 * width, r = size(0.42 * width);
+        if (len && ok(s)) out.push(["m", r6(s[0]), r6(s[1]), r6(r), r6(outward[0] * len), r6(outward[1] * len)]);
+      }
+      // 胸：軀幹三成的高度，左右各一個圓放大或縮小。側身時兩個圓疊在一起，只放一個
+      const bust = amount("bust"), chest = at(0.3), gap = dist(sA, sB), across = unit(sub(sB, sA));
+      if (bust) {
+        const centers = gap > 0.9 * fw ? [-1, 1].map((side) => [chest[0] + across[0] * side * 0.24 * gap, chest[1] + across[1] * side * 0.24 * gap]) : [chest];
+        for (const c of centers) if (ok(c)) out.push(["s", r6(c[0]), r6(c[1]), r6(across[0]), r6(across[1]), r6(size(0.26 * width)), r6(size(0.26 * width)), r6(bust * 0.22)]);
+      }
+    }
+    // 四肢：上臂 + 前臂、大腿 + 小腿。兩段在關節的漸變長度一樣，一起調的時候接縫處的效果剛好接起來
+    const limb = (root, joint, end, kRoot, kEnd, wide) => {
+      if (!root || !joint) return;
+      const a = dist(root, joint), b = end ? dist(joint, end) : 0, seam = end ? 0.12 * Math.min(a, b) : 0;
+      if (end) pinch(lerp(root, joint, wide.start), joint, clamp(wide.root[0] * a, wide.root[1] * fw, wide.root[2] * fw), kRoot, 0.13 * a, seam);
+      else pinch(lerp(root, joint, wide.start), lerp(root, joint, 0.93), clamp(wide.root[0] * a, wide.root[1] * fw, wide.root[2] * fw), kRoot, 0.13 * a, 0.08 * a);
+      if (end) pinch(joint, lerp(joint, end, 0.9), clamp(wide.end[0] * b, wide.end[1] * fw, wide.end[2] * fw), kEnd, seam, 0.1 * b);
+    };
+    for (const n of [0, 1]) {
+      limb(J(POSE.shoulders[n]), J(POSE.elbows[n]), J(POSE.wrists[n]), -0.24 * amount("arm"), -0.24 * amount("arm"),
+        { start: 0.22, root: [0.34, 0.5, 0.85], end: [0.28, 0.42, 0.72] });
+      limb(J(POSE.hips[n]), J(POSE.knees[n]), J(POSE.ankles[n]), -0.22 * amount("thigh"), -0.22 * amount("calf"),
+        { start: 0.14, root: [0.36, 0.7, 1.25], end: [0.27, 0.45, 0.9] });
+    }
+    // 腿長：把腰線（兩髖中點）往頭的方向提。往下一路帶到腳（腿被拉長），往上只到肩膀（軀幹短一點），頭和肩不動
+    const legLen = amount("legLen"), [hA, hB] = POSE.hips.map(J);
+    if (legLen && torso && hA && hB) {
+      let leg = 0;
+      for (const n of [0, 1]) {
+        const hip = J(POSE.hips[n]), knee = J(POSE.knees[n]), ankle = J(POSE.ankles[n]);
+        if (hip && knee) leg = Math.max(leg, dist(hip, knee) + (ankle ? dist(knee, ankle) : 0.95 * dist(hip, knee)));
+      }
+      const c = mid(hA, hB), up = unit(sub(torso.top, c)), ra = size(0.95 * dist(torso.top, c)), rb = size(1.02 * leg), rs = size(1.4 * torso.width);
+      const len = clamp(legLen * 0.06 * leg, -0.49 * Math.min(ra, rb, rs), 0.49 * Math.min(ra, rb, rs));
+      if (leg > 0 && ok(c)) out.push(["e", r6(c[0]), r6(c[1]), r6(up[0]), r6(up[1]), r6(ra), r6(rb), r6(rs), r6(up[0] * len), r6(up[1] * len)]);
     }
     return out;
   }
+  /** 這個骨架調得了哪幾條身體的滑桿（看不到的部位調不了） */
+  const bodyKeys = (lm, pose, asp) => new Set(SHAPE_SLIDERS.filter((k) => buildBody(lm, { [k]: 100 }, pose, asp).length));
 
   // ---------- 滑桿 → 圖層（皮膚、膚色、妝感）----------
   // 形狀用的特徵點編號（MediaPipe Face Mesh）。A 是照片左邊那一側，B 是右邊
@@ -158,7 +343,7 @@
     let v = [-u[1], u[0]];
     if (dot(v, sub(P(152), eyeMid)) < 0) v = [-v[0], -v[1]];
     const s = dist(P(234), P(454));
-    const outward = (p) => (dot(sub(p, eyeMid), u) > 0 ? u : [-u[0], -u[1]]);
+    const sideAt = sideOf(lm, eyeMid, u, v);
     const at = (p, a, b) => [p[0] + u[0] * a + v[0] * b, p[1] + u[1] * a + v[1] * b];      // 從 p 沿臉的橫向走 a、縱向走 b
     const flat = (pts) => pts.flatMap((p) => [r5(p[0]), r5(p[1])]);
     /** 用到才放進 shapes，回傳名字 */
@@ -186,7 +371,7 @@
     if (fold > 0) {
       const noseW = dist(P(64), P(294)), mouthW = dist(P(61), P(291)), names = [];
       for (const [name, ala, corner] of [["foldA", 64, 61], ["foldB", 294, 291]]) {
-        const o = outward(P(ala)), side = dot(o, u) > 0 ? 1 : -1;
+        const side = sideAt(P(ala));
         const a = at(P(ala), side * 0.2 * noseW, -0.05 * noseW), b = at(P(corner), side * 0.3 * mouthW, 0.15 * mouthW), half = 0.07 * s;
         names.push(use(name, () => [at(a, -half, 0), at(a, half, 0), at(b, half, 0), at(b, -half, 0)]));
       }
@@ -420,7 +605,7 @@
   }
 
   // ---------- 變形（和 server/app/retouch.py 的 _one / displace 相同）----------
-  const radius = (p) => (p[0] === "m" ? p[3] : Math.max(p[5], p[6]));
+  const ramp = (v) => v * v * (3 - 2 * v);
   function displace(prims, x, y, out) {
     let dx = 0, dy = 0;
     for (const p of prims) {
@@ -428,38 +613,90 @@
       if (p[0] === "m") {
         const t2 = (ex * ex + ey * ey) / (p[3] * p[3]);
         if (t2 < 1) { const w = (1 - t2) * (1 - t2); dx -= p[4] * w; dy -= p[5] * w; }
-      } else {
+      } else if (p[0] === "s") {
         const a = (ex * p[3] + ey * p[4]) / p[5], b = (ey * p[3] - ex * p[4]) / p[6], t2 = a * a + b * b;
         if (t2 < 1) { const w = p[7] * (1 - t2) * (1 - t2); dx -= w * ex; dy -= w * ey; }
+      } else if (p[0] === "c") {
+        const length = Math.hypot(p[3] - p[1], p[4] - p[2]), ux = (p[3] - p[1]) / length, uy = (p[4] - p[2]) / length, along = ex * ux + ey * uy;
+        if (along <= -p[7] || along >= length + p[8]) continue;
+        const px = ex - along * ux, py = ey - along * uy, t2 = (px * px + py * py) / (p[5] * p[5]);
+        if (t2 >= 1) continue;
+        let w = p[6] * (1 - t2) * (1 - t2);
+        if (along < p[7]) w *= ramp((along + p[7]) / (2 * p[7]));
+        if (along > length - p[8]) w *= ramp((length + p[8] - along) / (2 * p[8]));
+        dx -= w * px; dy -= w * py;
+      } else if (p[0] === "l") {
+        // 沿線推：每一段的閉式，和 server 的 _line 相同
+        const r = p[1], q = 1 / (r * r), gain = 15 / (16 * r);
+        for (let i = 2; i + 7 < p.length; i += 4) {
+          const sx = p[i + 4] - p[i], sy = p[i + 5] - p[i + 1], length = Math.hypot(sx, sy);
+          if (length < 1e-9) continue;
+          const fx = x - p[i], fy = y - p[i + 1], t = (fx * sx + fy * sy) / length, c = 1 - (fx * fx + fy * fy - t * t) * q;
+          if (c <= 0) continue;
+          const h = r * Math.sqrt(c), lo = Math.max(-t, -h), hi = Math.min(length - t, h);
+          if (lo >= hi) continue;
+          const lo2 = lo * lo, hi2 = hi * hi;
+          const i0 = hi * (c * c - 2 * c * q * hi2 / 3 + q * q * hi2 * hi2 / 5) - lo * (c * c - 2 * c * q * lo2 / 3 + q * q * lo2 * lo2 / 5);
+          const i1 = hi2 * (c * c / 2 - c * q * hi2 / 2 + q * q * hi2 * hi2 / 6) - lo2 * (c * c / 2 - c * q * lo2 / 2 + q * q * lo2 * lo2 / 6);
+          const bx = (p[i + 6] - p[i + 2]) / length, by = (p[i + 7] - p[i + 3]) / length;
+          dx -= gain * ((p[i + 2] + bx * t) * i0 + bx * i1); dy -= gain * ((p[i + 3] + by * t) * i0 + by * i1);
+        }
+      } else {
+        let a = ex * p[3] + ey * p[4];
+        a /= a >= 0 ? p[5] : p[6];
+        const b = (ey * p[3] - ex * p[4]) / p[7], t2 = a * a + b * b;
+        if (t2 < 1) { const w = (1 - t2) * (1 - t2); dx -= p[8] * w; dy -= p[9] * w; }
       }
     }
     out[0] = dx; out[1] = dy;
   }
+  /** 一個元件會動到的範圍；和 server 的 _extent 相同 */
+  function extentOf(p) {
+    if (p[0] === "c") {
+      const length = Math.hypot(p[3] - p[1], p[4] - p[2]), ux = (p[3] - p[1]) / length, uy = (p[4] - p[2]) / length;
+      const ax = p[1] - ux * p[7], ay = p[2] - uy * p[7], bx = p[3] + ux * p[8], by = p[4] + uy * p[8];
+      return [Math.min(ax, bx) - p[5], Math.min(ay, by) - p[5], Math.max(ax, bx) + p[5], Math.max(ay, by) + p[5]];
+    }
+    if (p[0] === "e") {
+      const xs = [], ys = [];
+      for (const a of [-p[6], p[5]]) for (const b of [-p[7], p[7]]) { xs.push(p[1] + p[3] * a - p[4] * b); ys.push(p[2] + p[4] * a + p[3] * b); }
+      return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    }
+    if (p[0] === "l") {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 2; i < p.length; i += 4) { x0 = Math.min(x0, p[i]); y0 = Math.min(y0, p[i + 1]); x1 = Math.max(x1, p[i]); y1 = Math.max(y1, p[i + 1]); }
+      return [x0 - p[1], y0 - p[1], x1 + p[1], y1 + p[1]];
+    }
+    const r = p[0] === "m" ? p[3] : Math.max(p[5], p[6]);
+    return [p[1] - r, p[2] - r, p[1] + r, p[2] + r];
+  }
   function extent(prims) {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const p of prims) { const r = radius(p); x0 = Math.min(x0, p[1] - r); y0 = Math.min(y0, p[2] - r); x1 = Math.max(x1, p[1] + r); y1 = Math.max(y1, p[2] + r); }
+    for (const p of prims) { const e = extentOf(p); x0 = Math.min(x0, e[0]); y0 = Math.min(y0, e[1]); x1 = Math.max(x1, e[2]); y1 = Math.max(y1, e[3]); }
     return [x0, y0, x1, y1];
   }
 
-  /** 畫面要畫的三角形：[x, y, 取樣 x, 取樣 y]。前 6 個點是整張原圖，後面每張臉一塊格子蓋上去。 */
+  /** 畫面要畫的三角形：[x, y, 取樣 x, 取樣 y]。前 6 個點是整張原圖，後面每一組元件一塊格子蓋上去。
+   *  groups：[{prims, grid}]，照順序畫，後面的蓋前面的：身體的（範圍大、格子粗）排前面，臉的（格子細）排後面。 */
   function buildMesh(groups, asp) {
-    groups = groups.filter((g) => g.length);
-    const all = groups.flat(), data = new Float32Array(24 + groups.length * GRID * GRID * 24), d = [0, 0];
+    groups = groups.filter((g) => g.prims.length);
+    const all = groups.flatMap((g) => g.prims), d = [0, 0];
+    const data = new Float32Array(24 + groups.reduce((sum, g) => sum + g.grid * g.grid * 24, 0));
     data.set([0, 0, 0, 0, 1, 0, 1, 0, 0, asp, 0, asp, 1, 0, 1, 0, 1, asp, 1, asp, 0, asp, 0, asp]);
     let o = 24;
-    const n = GRID + 1, sx = new Float32Array(n * n), sy = new Float32Array(n * n);
-    for (const prims of groups) {
+    for (const { prims, grid } of groups) {
+      const n = grid + 1, sx = new Float32Array(n * n), sy = new Float32Array(n * n);
       let [x0, y0, x1, y1] = extent(prims);
       x0 = clamp(x0, 0, 1); x1 = clamp(x1, 0, 1); y0 = clamp(y0, 0, asp); y1 = clamp(y1, 0, asp);
-      // 別張臉的元件伸進這一塊的也要算：重疊的地方兩塊畫出來才會一樣
-      const near = all.filter((p) => { const r = radius(p); return p[1] + r > x0 && p[1] - r < x1 && p[2] + r > y0 && p[2] - r < y1; });
+      // 別組的元件伸進這一塊的也要算：重疊的地方兩塊畫出來才會一樣
+      const near = all.filter((p) => { const e = extentOf(p); return e[2] > x0 && e[0] < x1 && e[3] > y0 && e[1] < y1; });
       for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
-        const x = x0 + (x1 - x0) * i / GRID, y = y0 + (y1 - y0) * j / GRID;
+        const x = x0 + (x1 - x0) * i / grid, y = y0 + (y1 - y0) * j / grid;
         displace(near, x, y, d);
         sx[j * n + i] = clamp(x + d[0], 0, 1); sy[j * n + i] = clamp(y + d[1], 0, asp);
       }
-      const put = (i, j) => { data[o++] = x0 + (x1 - x0) * i / GRID; data[o++] = y0 + (y1 - y0) * j / GRID; data[o++] = sx[j * n + i]; data[o++] = sy[j * n + i]; };
-      for (let j = 0; j < GRID; j++) for (let i = 0; i < GRID; i++) { put(i, j); put(i + 1, j); put(i, j + 1); put(i + 1, j); put(i + 1, j + 1); put(i, j + 1); }
+      const put = (i, j) => { data[o++] = x0 + (x1 - x0) * i / grid; data[o++] = y0 + (y1 - y0) * j / grid; data[o++] = sx[j * n + i]; data[o++] = sy[j * n + i]; };
+      for (let j = 0; j < grid; j++) for (let i = 0; i < grid; i++) { put(i, j); put(i + 1, j); put(i, j + 1); put(i + 1, j); put(i + 1, j + 1); put(i, j + 1); }
     }
     return data;
   }
@@ -824,7 +1061,7 @@
       const mp = await import(`${vendor}/vision_bundle.mjs`);
       return mp.PoseLandmarker.createFromOptions(
         { wasmLoaderPath: `${vendor}/vision_wasm_internal.js`, wasmBinaryPath: `${vendor}/vision_wasm_internal.wasm` },
-        { baseOptions: { modelAssetPath: `${vendor}/pose_landmarker_full.task`, delegate: "CPU" }, runningMode: "IMAGE", numPoses: 3,
+        { baseOptions: { modelAssetPath: `${vendor}/pose_landmarker_full.task`, delegate: "CPU" }, runningMode: "IMAGE", numPoses: 4,
           minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4 });
     })();
     posePromise.catch(() => { posePromise = null; });
@@ -854,6 +1091,32 @@
     const px = (i) => [x0 + body[i].x * rw, y0 + body[i].y * rh];
     const seesEars = POSE_EARS.every((i) => (body[i].visibility ?? 1) >= 0.4);
     return { shoulders: POSE_SHOULDERS.map(px), head: seesEars ? mid(px(POSE_EARS[0]), px(POSE_EARS[1])) : [cx, cy] };
+  }
+
+  /** 這張臉的主人的全身骨架：33 個關節 [x, y, 看得到的程度]（等比座標）。找不到回傳 null。
+   *  先看大範圍（全身）；團照裡人太多、這個人沒被挑到時，再只看上半身試一次（那樣腿就調不了）。 */
+  function bodyOf(img, pose, face) {
+    const iw = img.naturalWidth, ih = img.naturalHeight, fb = face.box;
+    const size = Math.max(fb[2] - fb[0], fb[3] - fb[1]) * iw, cx = (fb[0] + fb[2]) / 2 * iw, cy = (fb[1] + fb[3]) / 2 * iw;
+    for (const [side, up, down] of [[4.5, 2.5, 11], [2.6, 0.8, 5.5]]) {
+      const x0 = Math.max(0, Math.round(cx - side * size)), x1 = Math.min(iw, Math.round(cx + side * size));
+      const y0 = Math.max(0, Math.round(fb[1] * iw - up * size)), y1 = Math.min(ih, Math.round(fb[1] * iw + down * size));
+      const rw = x1 - x0, rh = y1 - y0, k = Math.min(1, 640 / Math.max(rw, rh));
+      poseCanvas.width = Math.max(8, Math.round(rw * k)); poseCanvas.height = Math.max(8, Math.round(rh * k));
+      poseCanvas.getContext("2d").drawImage(img, x0, y0, rw, rh, 0, 0, poseCanvas.width, poseCanvas.height);
+      let body = null, best = size * 0.8;
+      for (const points of pose.detect(poseCanvas).landmarks || []) {
+        const nose = points[POSE_NOSE], d = Math.hypot(x0 + nose.x * rw - cx, y0 + nose.y * rh - cy);
+        if (d < best) { best = d; body = points; }
+      }
+      if (!body || POSE_SHOULDERS.some((i) => (body[i].visibility ?? 1) < 0.5)) continue;
+      // 畫面外的關節模型也會給一個位置，但那是猜的：當作看不到
+      return body.map((q) => {
+        const x = x0 + q.x * rw, y = y0 + q.y * rh, inside = x >= -0.02 * iw && x <= 1.02 * iw && y >= -0.02 * ih && y <= 1.02 * ih;
+        return [r5(x / iw), r5(y / iw), inside ? q.visibility ?? 1 : Math.min(q.visibility ?? 1, 0.3)];
+      });
+    }
+    return null;
   }
 
   /** 脖子沒露出來時用骨架推。source 是預覽圖的畫布 */
@@ -918,11 +1181,73 @@
     return { edges, how: "pose" };
   }
 
+  // ---------- 給 app 用的引擎（沒有畫面）----------
+  // Culldrop 的 iOS app 在一個看不見的網頁裡載入這個檔，用同一組模型、同一段程式看懂照片（臉、骨架、脖子、身體皮膚），
+  // 所以在手機上調和在返圖頁調，抓到的位置一模一樣。這裡只回傳資料，不碰畫面；滑桿 → 元件的公式 app 有自己的一份。
+  // 每個函式的前三個參數都是 (分享碼, 照片 id, 模型的位置)；臉用 {box, lm} 表示，和編輯器裡的一樣。
+  const engine = (() => {
+    let photo = null;       // 一次只看一張：{key, id, img, source}
+    async function load(key, id) {
+      if (photo && photo.key === key && photo.id === id) return photo;
+      const img = new Image();
+      img.src = id.startsWith("data:") ? id : `/media/${key}/p/${id}`;          // 和編輯器一樣：永遠看原圖；app 手機上還沒上傳的照片直接給圖（data:）
+      await img.decode();
+      const source = document.createElement("canvas");
+      source.width = img.naturalWidth; source.height = img.naturalHeight;
+      source.getContext("2d", { willReadFrequently: true }).drawImage(img, 0, 0);
+      photo = { key, id, img, source };
+      return photo;
+    }
+    const points = (lm) => lm.map((p) => [r6(p[0]), r6(p[1])]);
+    return {
+      /** 整張圖找臉：{w, h, faces: [478 個點…]} */
+      async faces(key, id, vendor) {
+        const { img } = await load(key, id), vision = await loadVision(vendor);
+        const found = await detectFaces(img, vision, () => {}, () => true);
+        return { w: img.naturalWidth, h: img.naturalHeight, faces: found.map(points) };
+      },
+      /** 使用者點的位置 (x, y) 有沒有臉（手動加臉）：478 個點，沒有是 null */
+      async faceAt(key, id, vendor, x, y) {
+        const { img } = await load(key, id), vision = await loadVision(vendor);
+        const iw = img.naturalWidth, short = Math.min(iw, img.naturalHeight);
+        for (const f of [0.1, 0.2, 0.4, 0.8]) {
+          const lm = landmarksAt(img, vision.loose, x * iw, y * iw, short * f);
+          if (lm && inBox(boxOf(lm), x, y)) return points(lm);
+        }
+        return null;
+      },
+      /** 幫只知道位置的臉（別人手動加的）補找特徵點 */
+      async locate(key, id, vendor, box) {
+        const { img } = await load(key, id), vision = await loadVision(vendor), iw = img.naturalWidth;
+        const lm = landmarksAt(img, vision.loose, (box[0] + box[2]) / 2 * iw, (box[1] + box[3]) / 2 * iw, Math.max(box[2] - box[0], box[3] - box[1]) * iw * 2.2);
+        return lm && iou(boxOf(lm), box) > 0.3 ? points(lm) : null;
+      },
+      /** 這張臉的主人的全身骨架：33 個關節 [x, y, 看得到的程度]，找不到是 null */
+      async pose(key, id, vendor, face) {
+        const { img } = await load(key, id);
+        return bodyOf(img, await loadPose(vendor), face);
+      },
+      /** 脖子：{edges, how}（how 是 "skin" 或 "pose"），找不到是 null */
+      async neck(key, id, vendor, face) {
+        const { img, source } = await load(key, id), segmenter = await loadSegmenter(vendor), pose = await loadPose(vendor);
+        const skeleton = skeletonOf(img, pose, face);
+        return neckFromSkin(img, segmenter, face, skeleton) || (skeleton && neckFromPose(img, skeleton, source, face)) || null;
+      },
+      /** 第 index 張臉的主人露出來的身體皮膚：{shape: {box, png}, gains}，沒有是 null。faces 是照片上所有的臉（皮膚要分給離得近的人） */
+      async skin(key, id, vendor, faces, index) {
+        const { img } = await load(key, id);
+        return analyseBody(img, await loadSegmenter(vendor), faces[index], faces);
+      },
+    };
+  })();
+
   // ---------- 介面 ----------
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(10)), (b) => "0123456789abcdefghijklmnopqrstuvwxyz"[b % 36]).join("");
   const sameParams = (a, b) => SLIDERS.every(([k]) => ((a || {})[k] || 0) === ((b || {})[k] || 0));
   const signed = (v) => (v > 0 ? `+${v}` : `${v}`);
+  /** 滑桿的軌道：圓鈕左邊那一段亮起來（style.css 用 --p 畫） */
+  const fill = (input) => input.style.setProperty("--p", `${(input.value - input.min) / (input.max - input.min) * 100}%`);
   function timeAgo(at) {
     const sec = Date.now() / 1000 - at;
     if (sec < 60) return t("剛剛");
@@ -938,7 +1263,7 @@
     const api = `/api/share/${key}/retouch/${photo.id}`;
     const S = {
       alive: true, img: null, asp: 1, renderer: null, view: { s: 1, x: 0, y: 0 }, fitScale: 1,
-      faces: [],            // {id, lm, box, params, prims, shapes, layers, saved, by}；saved 是伺服器上的那一份（沒修過是 null）
+      faces: [],            // {id, lm, box, params, prims, bprims, shapes, layers, saved, by}；saved 是伺服器上的那一份（沒修過是 null）。bprims 是身體的元件（存檔時叫 body）
       source: null, painted: new Map(),      // 預覽圖的畫布（原圖的像素）；每張臉調色算好的結果
       sel: null, adding: false, original: false, busy: false, vision: null,
       pending: 0,           // 還在分析身體皮膚的臉有幾張（算完才能存）
@@ -1014,7 +1339,13 @@
     const addTab = (label, box, items) => {
       const button = el("button"), count = el("em"), index = tabs.length;
       button.append(el("span", "", t(label)), count);
-      button.onclick = () => { S.tab = index; S.showLog = false; refresh(); };
+      button.onclick = () => {
+        const was = S.tab;
+        S.tab = index; S.showLog = false;
+        button.scrollIntoView({ inline: "nearest", block: "nearest" });      // 分頁多、字長的語言一列放不下，會左右捲
+        if ((was === SHAPE_TAB) !== (index === SHAPE_TAB)) showTab();      // 進出身體那一頁才換視野，其他分頁之間不動使用者自己拉的位置
+        refresh();
+      };
       tabBar.append(button);
       pane.append(box);
       tabs.push({ button, count, box, items });
@@ -1046,11 +1377,11 @@
 
     // ----- 狀態 -----
     const selected = () => S.faces.find((f) => f.id === S.sel) || null;
-    const edited = (f) => f.prims.length > 0 || f.layers.length > 0;
+    const edited = (f) => f.prims.length > 0 || f.bprims.length > 0 || f.layers.length > 0;
     const isDirty = (f) => (f.saved ? !sameParams(f.params, f.saved.params) : edited(f));
-    const blank = () => ({ params: {}, prims: [], shapes: {}, layers: [] });
+    const blank = () => ({ params: {}, prims: [], bprims: [], shapes: {}, layers: [] });
     /** 把伺服器上的那一份放回這張臉 */
-    const fromSaved = (f) => { const r = f.saved; Object.assign(f, r ? { params: { ...r.params }, prims: r.prims, shapes: r.shapes || {}, layers: r.layers || [] } : blank()); };
+    const fromSaved = (f) => { const r = f.saved; Object.assign(f, r ? { params: { ...r.params }, prims: r.prims, bprims: r.body || [], shapes: r.shapes || {}, layers: r.layers || [] } : blank()); };
     const dirtyFaces = () => S.faces.filter(isDirty);
     const ordered = () => [...S.faces].sort((a, b) => (a.box[0] + a.box[2]) - (b.box[0] + b.box[2]));
     /** 「臉 N」：照片上由左到右數。紀錄裡的臉可能已經被重設、id 對不上了，就用它當時的位置找 */
@@ -1104,10 +1435,20 @@
       analyse(f);
     }
 
-    /** 有些滑桿要先看懂照片才能用：身體膚色要知道哪裡是皮膚，脖子要知道脖子在哪。第一次動到才去找 */
+    /** 有些滑桿要先看懂照片才能用：身體膚色要知道哪裡是皮膚，脖子要知道脖子在哪，身體要知道骨架。第一次動到才去找 */
     function analyse(f) {
       if (f.body === undefined && BODY_SLIDERS.some((name) => f.params[name])) findBody(f);
       if (f.neck === undefined && f.params.neck) findNeck(f);
+      if (f.pose === undefined && SHAPE_SLIDERS.some((name) => f.params[name])) findPose(f);
+    }
+
+    /** 切到身體那一頁：把整個人放進畫面，順便先把骨架找好（才知道哪幾條調得了） */
+    function showTab() {
+      const f = selected();
+      if (!f || S.preview) return;
+      if (S.tab !== SHAPE_TAB) { focusFace(f); return; }
+      focusBody(f);
+      if (f.lm && f.pose === undefined) findPose(f);
     }
 
     /** 把這張臉的數值整組換成 values × scale（預設、貼上、套用到全部都走這裡）。元件和圖層會照這張臉自己的特徵點重算 */
@@ -1161,7 +1502,28 @@
     function rebuild(f) {
       // 調回和存檔時一樣：用存檔那份（可能是別人算的），畫面才會和伺服器輸出的一樣
       if (f.saved && sameParams(f.params, f.saved.params)) fromSaved(f);
-      else if (f.lm) { f.prims = buildPrims(f.lm, f.params, f.neck || null); Object.assign(f, buildLook(f.lm, f.params, f.body || null)); }
+      else if (f.lm) {
+        f.prims = buildPrims(f.lm, f.params, f.neck || null); f.bprims = buildBody(f.lm, f.params, f.pose || null, S.asp);
+        Object.assign(f, buildLook(f.lm, f.params, f.body || null));
+      }
+    }
+
+    /** 第一次用到身體的滑桿：找這個人的骨架。f.pose：undefined 還沒找、null 正在找、false 找不到、其他是 33 個關節 */
+    async function findPose(f) {
+      f.pose = null; S.pending++;
+      setStatus(t("找身體的位置…（第一次要下載模型，比較久）")); refresh();
+      try {
+        const pose = await loadPose(vendor);
+        if (!S.alive) return;
+        f.pose = bodyOf(S.img, pose, f) || false;
+        f.poseKeys = f.pose ? bodyKeys(f.lm, f.pose, S.asp) : new Set();
+        if (!f.pose) toast(t("找不到這個人的身體，身體的滑桿調不了"));
+        else if (f.poseKeys.size < SHAPE_SLIDERS.length) toast(t("照片裡看不到的部位調不了"));
+        else setStatus("");
+      } catch { f.pose = undefined; toast(t("身體的位置分析失敗，再調一次試試")); }
+      S.pending--;
+      rebuild(f); remesh(); refresh();
+      if (f.pose && S.sel === f.id && S.tab === SHAPE_TAB) focusBody(f);
     }
 
     /** 第一次動到脖子：先找露出來的脖子皮膚，沒有再用骨架推。f.neck：undefined 還沒找、null 正在找、false 找不到（用估的）、其他是結果 */
@@ -1233,9 +1595,9 @@
 
     function remesh() {
       if (!S.renderer) return;
-      const items = S.preview ? Object.entries(S.preview.state).map(([id, f]) => ({ id, prims: f.prims, shapes: f.shapes, layers: f.layers })) : S.faces;
+      const items = S.preview ? Object.entries(S.preview.state).map(([id, f]) => ({ id, prims: f.prims, bprims: f.body || [], shapes: f.shapes, layers: f.layers })) : S.faces;
       repaint(items);
-      S.renderer.setMesh(buildMesh(items.map((f) => f.prims), S.asp));
+      S.renderer.setMesh(buildMesh([...items.map((f) => ({ prims: f.bprims, grid: GRID_BODY })), ...items.map((f) => ({ prims: f.prims, grid: GRID }))], S.asp));
       draw();
     }
 
@@ -1272,6 +1634,16 @@
     function focusFace(f) {
       const b = f.box, w = b[2] - b[0], h = b[3] - b[1];
       fit([b[0] - w * 0.9, b[1] - h * 0.9, b[2] + w * 0.9, b[3] + h * 0.7]);
+    }
+    /** 把這個人整個放進畫面：找到骨架就照看得到的關節，還沒有就照臉的大小估 */
+    function focusBody(f) {
+      const b = f.box, w = b[2] - b[0], h = b[3] - b[1];
+      let r = [b[0] - 3 * w, b[1] - h, b[2] + 3 * w, b[3] + 8 * h];
+      if (f.pose) {
+        const seen = f.pose.filter((q) => q[2] >= 0.5);
+        r = [Math.min(b[0], ...seen.map((q) => q[0])) - w, Math.min(b[1], ...seen.map((q) => q[1])) - h, Math.max(b[2], ...seen.map((q) => q[0])) + w, Math.max(b[3], ...seen.map((q) => q[1])) + 0.6 * h];
+      }
+      fit([Math.max(0, r[0]), Math.max(0, r[1]), Math.min(1, r[2]), Math.min(S.asp, r[3])]);
     }
     function zoomAt(px, py, factor) {
       const s = clamp(S.view.s * factor, S.fitScale * 0.7, S.fitScale * 20), k = s / S.view.s;
@@ -1339,7 +1711,9 @@
       });
       for (const [k] of SLIDERS) {
         const v = f ? f.params[k] || 0 : 0, row = sliderEls[k];
-        row.input.value = v; row.input.disabled = !usable;
+        // 身體的滑桿：骨架找到之後，照片裡看不到的部位那幾條不能調（已經有值的還是可以歸零）
+        const hidden = usable && SHAPE_SLIDERS.includes(k) && f.poseKeys && !f.poseKeys.has(k) && !v;
+        row.input.value = v; row.input.disabled = !usable || hidden; fill(row.input);
         row.val.textContent = signed(v); row.val.classList.toggle("set", v !== 0);
         row.zero.classList.toggle("off", v === 0 || !usable);
       }
@@ -1352,6 +1726,7 @@
       }
       strengthRow.hidden = !(usable && f.preset);
       if (f && f.preset) { strengthIn.value = f.preset.strength; strengthVal.textContent = `${f.preset.strength}%`; }
+      fill(strengthIn);
       // 舊版本的提示
       banner.hidden = !locked;
       if (locked) {
@@ -1370,7 +1745,7 @@
     function select(id, focus) {
       S.sel = id; S.adding = false;
       const f = selected();
-      if (f && focus) focusFace(f);
+      if (f && focus) { if (S.tab === SHAPE_TAB) showTab(); else focusFace(f); }
       if (f) S.showLog = false;
       refresh();
     }
@@ -1523,7 +1898,7 @@
       const name = author(() => commit(force));
       if (!name) return;
       const faces = {};
-      for (const f of dirty) faces[f.id] = edited(f) ? { box: f.box, params: f.params, prims: f.prims, shapes: f.shapes, layers: f.layers } : null;
+      for (const f of dirty) faces[f.id] = edited(f) ? { box: f.box, params: f.params, prims: f.prims, body: f.bprims, shapes: f.shapes, layers: f.layers } : null;
       S.busy = true; setStatus(t("儲存中…")); refresh();
       try {
         const used = dirty.find((f) => f.preset), note = used ? t("一鍵美顏：{name}", { name: t(used.preset.name) }) : "";
@@ -1694,7 +2069,7 @@
       if (e.key === "Escape" && !typing) { if (!dialog.hidden) return; if (S.preview) leavePreview(); else close(); }
     };
     document.addEventListener("keydown", onKey, true);
-    const observer = new ResizeObserver(() => { const f = selected(); if (f) focusFace(f); else fit(); });
+    const observer = new ResizeObserver(() => { const f = selected(); if (f && S.tab === SHAPE_TAB) focusBody(f); else if (f) focusFace(f); else fit(); });
 
     // ----- 開始 -----
     (async () => {
@@ -1737,5 +2112,5 @@
     refresh();
   }
 
-  window.CulldropRetouch = { open };
+  window.CulldropRetouch = { open, engine };
 })();

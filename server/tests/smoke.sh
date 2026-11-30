@@ -168,7 +168,7 @@ R=$(curl -s -X PUT -H "$T" -H 'Content-Type: application/json' -d '{"name":"W","
 WK=$(echo $R | j 'd["share_key"]')
 
 echo "— 版本：app 靠它知道伺服器要不要更新"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 4 "api level reported"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 5 "api level reported"
 
 echo "— 人物同步：名字 → 照片，帶版本寫入"
 FT=$B/api/manage/albums/cos_2026/face-tags; T2="Authorization: Bearer tok2"
@@ -205,7 +205,7 @@ F1=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA1; F2=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA2
 fpost() { curl -s -o $TMP/fs.json -w '%{http_code}' -X POST -H "$1" -H 'Content-Type: application/json' -d "$2" $FS; }
 chk "$(curl -s -o /dev/null -w '%{http_code}' $FS)" 401 "face sync needs token"
 chk "$(curl -s -H "$T" $FS | j '(d["epoch"], d["seq"], d["more"], d["records"])')" "('', 0, False, [])" "empty at first"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 4 "api level 4 (reported)"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 5 "api level 5 (reported)"
 NOPE=$(printf 'f%.0s' {1..64})
 chk "$(fpost "$T" "{\"source\":\"one\",\"epoch\":\"\",\"people\":[{\"id\":\"$P1\",\"name\":\" Saki \",\"created\":1},{\"id\":\"bad\"}],\"scans\":[{\"photo\":\"$J2\",\"faces\":[{\"id\":\"$F1\",\"person\":\"$P1\",\"vector\":\"AAEC\",\"box\":[0.1,0.2,0.3,0.4]},{\"id\":\"$F2\",\"person\":\"nope\"}]},{\"photo\":\"$NOPE\",\"faces\":[]}]}")" 200 "first scan accepted"
 EPF=$(j 'd["epoch"]' < $TMP/fs.json)
@@ -333,7 +333,7 @@ R=$(curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Conte
 chk "$(echo $R | j 'd["album"]')" "2026_11_15_殘星會" "chinese album name kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["tags"]')" "['人像', 'AI_VISION']" "chinese tags kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["creator"]')" "諾曼" "chinese creator kept"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 4 "api level 4"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 5 "api level 5"
 # 舊版 app 造成的分裂：同一場被拆成兩本，用工具併回來
 SZ=$(stat -f %z $TMP/zh8.jpg)
 curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Content-Range: bytes 0-$((SZ-1))/$SZ" \
@@ -405,8 +405,112 @@ for bad in (["band", ["nope"], [], 0.004, 0.002, 0.02, 0.9, 0.5, 1], ["band", ["
         raise SystemExit(f"accepted a bad layer: {bad}")
     except retouch.Invalid:
         pass
+# 身體的元件：另一份清單（body），範圍放寬到這個人的全身；多了「夾」和「長條形的推」兩種
+tall = Image.effect_noise((1200, 1800), 60).convert("RGB")
+head = [0.45, 0.1, 0.55, 0.2]
+pinch, slide = ["c", 0.5, 0.5, 0.5, 0.9, 0.08, -0.3, 0.03, 0.03], ["e", 0.5, 0.7, 0, -1, 0.3, 0.6, 0.2, 0, -0.03]
+person = retouch.clean_face({"box": head, "params": {"thigh": 50}, "body": [pinch, slide, ["c", 0.5, 0.5, 0.5, 0.9, 0.08, 0, 0.03, 0.03]]}, 1.5)
+assert person["prims"] == [] and [p[0] for p in person["body"]] == ["c", "e"], person
+assert retouch.same(person, dict(person)) and not retouch.same(person, {**person, "body": person["body"][:1]})
+dx, dy = retouch.displace([pinch], 0.53, 0.7)             # 軸右邊：變細 = 從更外面取樣，而且只動垂直軸的方向
+assert dx > 0.005 and dy == 0, (dx, dy)
+assert retouch.displace([pinch], 0.53, 0.47) == (0.0, 0.0) and abs(retouch.displace([pinch], 0.53, 0.5)[0] - dx / 2) < 1e-9     # 端點外沒有，端點上剛好一半
+knee = retouch.displace([["c", 0.5, 0.3, 0.5, 0.5, 0.08, -0.3, 0.03, 0.03], ["c", 0.5, 0.5, 0.5, 0.7, 0.08, -0.3, 0.03, 0.03]], 0.53, 0.51)
+assert abs(knee[0] - dx) < 1e-9, (knee, dx)               # 兩段接在同一個關節：接縫處加起來和中段一樣
+assert retouch.displace([slide], 0.5, 0.7) == (0.0, 0.03) and retouch.displace([slide], 0.5, 0.39) == (0.0, 0.0) and retouch.displace([slide], 0.5, 1.0)[1] > 0.01
+x0, y0, x1, y1 = ImageChops.difference(retouch.warp(tall.copy(), {"f": {"prims": [], "body": [pinch]}}), tall).getbbox()
+assert 500 <= x0 <= 512 and 560 <= y0 <= 572 and 688 <= x1 <= 700 and 1108 <= y1 <= 1120, (x0, y0, x1, y1)
+# 臉和身體併成一大塊時，臉上細的元件還是用細格子：和單獨算臉的結果幾乎一樣（格子的起點不同，差不到一個灰階）
+from PIL import ImageFilter
+soft = tall.filter(ImageFilter.GaussianBlur(2))
+eye = ["s", 0.48, 0.14, 1, 0, 0.03, 0.025, 0.4]
+alone = retouch.warp(soft.copy(), {"f": {"prims": [eye]}})
+both = retouch.warp(soft.copy(), {"f": {"prims": [eye], "body": [["c", 0.5, 0.5, 0.5, 0.9, 0.08, -0.3, 0.03, 0.03]]}})
+area = (500, 100, 660, 240)
+moved = max(hi for _, hi in ImageChops.difference(alone.crop(area), soft.crop(area)).getextrema())
+worst = max(hi for _, hi in ImageChops.difference(alone.crop(area), both.crop(area)).getextrema())
+assert moved >= 10 and worst <= 3, f"face detail changed when merged with the body: moved {moved}, differs by {worst}"
+for bad in ([["c", 0.5, 0.5, 0.5, 0.5, 0.08, -0.3, 0.03, 0.03]], [["c", 0.5, 0.5, 0.5, 0.9, 0.08, -0.9, 0.03, 0.03]], [["c", 0.5, 0.5, 0.5, 0.9, 0.9, -0.3, 0.03, 0.03]],
+            [["e", 0.5, 0.7, 0, -1, 0.3, 0.6, 0.02, 0, -0.03]], [["e", 0.5, 0.7, 0, 0, 0.3, 0.6, 0.2, 0, -0.03]], [["m", 0.5, 1.7, 0.1, 0.01, 0]], [["x", 0.5, 0.5]]):
+    try:
+        retouch.clean_face({"box": head, "body": bad}, 1.5)
+        raise SystemExit(f"accepted a bad body prim: {bad}")
+    except retouch.Invalid:
+        pass
+try:
+    retouch.clean_face({"box": head, "prims": [["m", 0.5, 0.7, 0.05, 0.01, 0]]}, 1.5)      # 臉的那一份還是只能在臉附近
+    raise SystemExit("accepted a face prim far from the face")
+except retouch.Invalid:
+    pass
 PYEOF
-chk $? 0 "warp and layers: identity stays identical, changes stay inside the face, bad layers are refused"
+chk $? 0 "warp and layers: identity stays identical, changes stay inside the face, bad layers are refused, body prims"
+$PY - "$ROOT/server" <<'PYEOF'
+import math, random, sys
+from PIL import Image, ImageChops
+sys.path.insert(0, sys.argv[1])
+from app import retouch
+# 沿線推（"l"）：沿著線對「推」做積分。直線中段線上的內容剛好移動 m，離線 d 是 m·(1 − d²/r²)^2.5，端點一半，處處連續
+r, m = 0.1, 0.03
+straight = ["l", r, 0.2, 0.5, 0, m, 0.8, 0.5, 0, m]
+near = lambda a, b: abs(a - b) < 1e-9
+dx, dy = retouch.displace([straight], 0.5, 0.5)
+assert dx == 0 and near(dy, -m), (dx, dy)                                              # 輸出的點往回取樣 = 內容往 m 的方向移動 m
+for d in (0.02, 0.05, 0.08):
+    assert near(retouch.displace([straight], 0.5, 0.5 + d)[1], -m * (1 - d * d / (r * r)) ** 2.5), d
+assert retouch.displace([straight], 0.5, 0.5 + r + 1e-6) == (0.0, 0.0)
+assert near(retouch.displace([straight], 0.2, 0.5)[1], -m / 2) and near(retouch.displace([straight], 0.8, 0.5)[1], -m / 2)      # 端點剛好一半
+assert retouch.displace([straight], 0.2 - r - 1e-6, 0.5) == (0.0, 0.0)
+bent = ["l", r, 0.3, 0.3, m, 0, 0.3, 0.6, m, 0, 0.7, 0.6, m, 0]                         # 轉角：兩邊各一半，加起來還是 m
+assert near(retouch.displace([bent], 0.3, 0.6)[0], -m)
+ramp = ["l", r, 0.2, 0.5, 0, 0, 0.8, 0.5, 0, m]                                         # 每個點各自的推動向量，中間線性內插
+assert near(retouch.displace([ramp], 0.5, 0.5)[1], -m / 2) and abs(retouch.displace([ramp], 0.65, 0.5)[1]) > abs(retouch.displace([ramp], 0.35, 0.5)[1])
+# 和直接數值積分比；沿任意方向走一小步，位移不會跳
+wavy = ["l", 0.12, 0.2, 0.5, 0.01, 0.03, 0.4, 0.42, -0.02, 0.04, 0.55, 0.6, 0.03, 0.0, 0.56, 0.75, 0.0, -0.05]
+def numeric(p, x, y, n=4000):
+    dx = dy = 0.0
+    for i in range(2, len(p) - 4, 4):
+        x0, y0, a0, b0, x1, y1, a1, b1 = p[i:i + 8]
+        length = math.hypot(x1 - x0, y1 - y0)
+        for k in range(n):
+            t = (k + 0.5) / n
+            w = 1 - ((x - x0 - (x1 - x0) * t) ** 2 + (y - y0 - (y1 - y0) * t) ** 2) / (p[1] * p[1])
+            if w > 0:
+                dx -= (a0 + (a1 - a0) * t) * w * w * length / n
+                dy -= (b0 + (b1 - b0) * t) * w * w * length / n
+    return dx * 15 / 16 / p[1], dy * 15 / 16 / p[1]
+random.seed(7)
+for _ in range(60):
+    x, y = random.uniform(0.05, 0.75), random.uniform(0.25, 0.9)
+    a, b = retouch.displace([wavy], x, y), numeric(wavy, x, y)
+    assert abs(a[0] - b[0]) < 1e-7 and abs(a[1] - b[1]) < 1e-7, (x, y, a, b)
+jump = 0.0
+for k in range(4000):
+    t = k / 4000
+    p0, p1 = retouch.displace([wavy], 0.05 + 0.7 * t, 0.3 + 0.55 * t), retouch.displace([wavy], 0.05 + 0.7 * (t + 0.00025), 0.3 + 0.55 * (t + 0.00025))
+    jump = max(jump, math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+assert jump < 2e-4, jump                                                                 # 一步 0.0002：最多動 |m| / r × 1.7 × 步長
+# 存檔的檢查：沒有效果的丟掉，不合規格的擋掉
+box = [0.35, 0.2, 0.65, 0.5]
+face = retouch.clean_face({"box": box, "prims": [["l", 0.1, 0.4, 0.3, 0.02, 0, 0.4, 0.4, 0.02, 0.01, 0.45, 0.45, 0, 0], ["l", 0.1, 0.4, 0.3, 0, 0, 0.4, 0.4, 0, 0]]}, 800 / 1200)
+assert face["prims"] == [["l", 0.1, 0.4, 0.3, 0.02, 0.0, 0.4, 0.4, 0.02, 0.01, 0.45, 0.45, 0.0, 0.0]], face
+many = lambda n: ["l", 0.1] + [v for i in range(n) for v in (0.4 + 0.005 * i, 0.3, 0.01, 0)]
+assert len(retouch.clean_face({"box": box, "prims": [many(24)]}, 800 / 1200)["prims"][0]) == 98
+for bad in (["l", 0.1, 0.4, 0.3, 0.02, 0], many(25), ["l", 0.1, 0.4, 0.3, 0.02, 0, 0.4, 0.4, 0.02],             # 一個點、太多點、長度不對
+            ["l", 0.1, 0.4, 0.3, 0.06, 0, 0.4, 0.4, 0, 0], ["l", 0.9, 0.4, 0.3, 0.02, 0, 0.4, 0.4, 0, 0],      # 推太遠（超過半徑的一半）、半徑太大
+            ["l", 0.1, 0.4, 0.3, 0.02, 0, 0.4, 1.4, 0, 0], ["l", 0.1, 0.4, 0.3, 0.02, 0, 0.4, 0.3, 0.02, 0],   # 離臉太遠、長度是 0
+            ["l", 0.1, 0.4, 0.3, 0.02, 0, 0.4, "x", 0, 0]):
+    try:
+        retouch.clean_face({"box": box, "prims": [bad]}, 800 / 1200)
+        raise SystemExit(f"accepted a bad line: {bad}")
+    except retouch.Invalid:
+        pass
+assert retouch.clean_face({"box": box, "body": [["l", 0.2, 0.4, 0.9, 0.02, 0, 0.4, 1.2, 0.02, 0]]}, 1.5)["body"]     # 身體那一份範圍比較大
+# 輸出：只動線的兩側 r 以內
+im = Image.effect_noise((1200, 800), 60).convert("RGB")
+x0, y0, x1, y1 = ImageChops.difference(retouch.warp(im.copy(), {"f": {"prims": [["l", 0.05, 0.4, 0.3, 0.015, 0, 0.4, 0.4, 0.015, 0]]}}), im).getbbox()
+assert 416 <= x0 <= 440 and 296 <= y0 <= 320 and 520 <= x1 <= 544 and 520 <= y1 <= 544, (x0, y0, x1, y1)        # 線 (480, 360)→(480, 480)、r = 60px
+PYEOF
+chk $? 0 "line push: moves by m on the line, falls off away from it, half at the ends, continuous, bad lines are refused"
 RK=$(curl -s -H "$T" -H 'Content-Type: application/json' -d '{"slug":"retouch_test"}' $B/api/manage/albums | j 'd["share_key"]')
 RP=$(put $TMP/RT01.JPG "dddd0001$(printf '%036d' 0)" retouch_test | j 'd["photo_id"]')
 RU=$B/api/share/$RK/retouch/$RP
@@ -423,6 +527,7 @@ R=$(rt "{\"parent\":null,\"author\":\"阿明\",\"message\":\"第一筆\",\"faces
 chk "$(echo $R | j '(len(d["commits"]), d["state"]["faceaaaa"]["by"], d["commits"][0]["changed"], d["commits"][0]["message"])')" "(1, '阿明', ['faceaaaa'], '第一筆')" "first commit"
 chk "$(echo $R | j '(d["commits"][0]["params"], d["commits"][0]["boxes"])')" "({'faceaaaa': {'slim': 40.0}}, {'faceaaaa': [0.2, 0.2, 0.4, 0.4]})" "commit list carries each face's sliders and position"
 chk "$(curl -s $B/api/share/$RK | j 'd["photos"][0]["retouch"]')" "$C1" "gallery points at the commit"
+chk "$(curl -s -H "$T" $B/api/manage/albums/retouch_test | j '(d["photos"][0]["retouch"], d["retouch"]["vendor"].startswith("/vendor/"))')" "('$C1', True)" "the app's album json points at the commit too"
 chk "$(curl -s "$RU?head=$C1" | j 'd')" "{'head': '$C1', 'unchanged': True}" "polling with the current head is cheap"
 # 小美開始改的時候還沒人存過（parent = null），她改的是另一張臉 → 自動接在阿明後面
 R=$(rt "{\"parent\":null,\"author\":\"小美\",\"faces\":{\"facebbbb\":$FB}}"); C2=$(echo $R | j 'd["head"]')
@@ -476,6 +581,17 @@ a, b = Image.open('$TMP/RT01.JPG'), Image.open('$TMP/rt_l.jpg')
 inside = lambda im: ImageStat.Stat(im.crop((300, 300, 420, 420)).convert('L'))
 print(inside(b).mean[0] > inside(a).mean[0] + 5, inside(b).stddev[0] < inside(a).stddev[0])")" "True True" "render with layers: brighter and smoother inside the shape"
 chk "$(rtc '{"author":"x","faces":{"faceaaaa":{"box":[0.2,0.2,0.4,0.4],"shapes":{"oval":[0.22,0.22,0.38,0.22,0.38,0.38]},"layers":[["band",["nope"],[],0.004,0.001,0.01,0.6,0.02,0.1]]}}}')" 400 "layer naming a missing shape → 400"
+# 身體的元件（body）也跟著紀錄走；只有身體、沒有臉的元件也算修過。順便帶一條沿線推（"l"，長度不固定的那一種）
+FBODY='{"box":[0.45,0.1,0.55,0.25],"params":{"waist":60},"body":[["c",0.5,0.3,0.5,0.5,0.1,-0.3,0.04,0.04],["l",0.03,0.5,0.35,0.005,0,0.5,0.45,0.005,0]]}'
+R=$(rt "{\"parent\":\"$C6\",\"author\":\"小美\",\"faces\":{\"facecccc\":$FBODY}}"); C7=$(echo $R | j 'd["head"]')
+chk "$(echo $R | j '(d["state"]["facecccc"]["body"], d["state"]["facecccc"]["prims"], d["commits"][0]["params"]["facecccc"])')" "([['c', 0.5, 0.3, 0.5, 0.5, 0.1, -0.3, 0.04, 0.04], ['l', 0.03, 0.5, 0.35, 0.005, 0.0, 0.5, 0.45, 0.005, 0.0]], [], {'waist': 60.0})" "body prims are saved with the face"
+curl -s -o $TMP/rt_b.jpg $B/media/$RK/retouch/$C7/o/$RP
+chk "$($PY -c "
+from PIL import Image, ImageChops
+a, b = Image.open('$TMP/rt_l.jpg'), Image.open('$TMP/rt_b.jpg')
+x0, y0, x1, y1 = ImageChops.difference(a, b).point(lambda v: 255 if v > 24 else 0).getbbox()
+print(470 <= x0 <= 500 and 300 <= y0 <= 340 and 700 <= x1 <= 730 and 620 <= y1 <= 660)")" "True" "render with body prims: only the body area moves"
+chk "$(rtc '{"author":"x","faces":{"facecccc":{"box":[0.45,0.1,0.55,0.25],"body":[["c",0.5,0.3,0.5,0.5,0.1,-0.9,0.04,0.04]]}}}')" 400 "body prim out of range → 400"
 rt "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
 # 刪照片：紀錄和輸出的檔一起清
 C5=$(rt "{\"parent\":null,\"author\":\"阿明\",\"faces\":{\"faceaaaa\":$FA}}" | j 'd["head"]')
