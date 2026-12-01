@@ -28,7 +28,7 @@ PYEOF
 (cd "$ROOT/server" && CULLDROP_DATA=$TMP/data CULLDROP_NAS_DIR=$TMP/nas CULLDROP_NAS_POLL=0.2 CULLDROP_TRUSTED_PROXIES=127.0.0.1 CULLDROP_DEVICE_TOKENS="iphone:devtok,ipad:tok2" CULLDROP_PUBLIC_URL=https://photos.test CULLDROP_RETOUCH=1 CULLDROP_WEB=$ROOT/web \
   $PY -m uvicorn app.main:app --host 127.0.0.1 --port $PORT > $TMP/server.log 2>&1 &)
 for i in {1..40}; do curl -s $B/healthz >/dev/null && break; sleep 0.25; done
-trap 'pkill -f "uvicorn app.main:app --host 127.0.0.1 --port $PORT"; rm -rf "$TMP"' EXIT
+trap 'pkill -f "uvicorn app.main:app --host 127.0.0.1 --port $PORT"; cp $TMP/server.log /tmp/smoke_server.log 2>/dev/null; rm -rf "$TMP"' EXIT
 
 put() { # put <file> <upload_id> <album> [extra headers...]
   local f=$1 uid=$2 album=$3; shift 3; local SZ=$(stat -f %z "$f")
@@ -633,6 +633,22 @@ chk "$(curl -s $B/api/share/$RK | j '[p.get("develop") for p in d["photos"] if p
 dv '{"recipe":{"version":1,"basic":{"exposure":0.2}}}' >/dev/null
 chk "$(curl -s $B/api/share/$RK | j '[p.get("develop") for p in d["photos"] if p["id"] == "'$RP'"]')" "[True]" "the album marks photos with colour edits"
 chk "$(curl -s -H "$T" $B/api/manage/albums/retouch_test | j '[p.get("develop") for p in d["photos"] if p["id"] == "'$RP'"]')" "[True]" "…in the manage listing too"
+# 編輯後的預覽：app 算好傳上來，清單告訴其他裝置該用哪一份
+LK=$(curl -s $B/api/share/$RK | j '[p.get("look") for p in d["photos"] if p["id"] == "'$RP'"][0]')
+chk "${#LK}" 12 "an edited photo has a preview id"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("look_ready") for p in d["photos"] if p["id"] == "'$RP'"]')" "[None]" "…not uploaded yet"
+DH=$(curl -s -H "$T" $DU | j 'd["commits"][0]["id"]'); RH=$(curl -s $RU | j 'd["head"] if d["state"] else ""')
+$PY -c "from PIL import Image; Image.new('RGB', (3000, 2000), (200, 120, 60)).save('$TMP/look.jpg', 'JPEG')"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -X POST --data-binary @$TMP/look.jpg "$B/api/share/$RK/look/$RP?develop=$DH&retouch=$RH")" 401 "uploading a preview needs the device token"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -X POST --data-binary @$TMP/look.jpg "$B/api/share/$RK/look/$RP?develop=000000000000&retouch=$RH")" 409 "a preview of an older edit is refused"
+chk "$(curl -s -H "$T" -X POST --data-binary @$TMP/look.jpg "$B/api/share/$RK/look/$RP?develop=$DH&retouch=$RH" | j 'd["look"]')" "$LK" "the uploaded preview gets the same id the listing gives"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -X POST --data-binary 'not a jpeg' "$B/api/share/$RK/look/$RP?develop=$DH&retouch=$RH")" 400 "a broken image is refused"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("look_ready") for p in d["photos"] if p["id"] == "'$RP'"]')" "[True]" "…and is ready now"
+chk "$(curl -s $B/api/share/$RK | j '[(p.get("look_w"), p.get("look_h")) for p in d["photos"] if p["id"] == "'$RP'"]')" "[(2048, 1365)]" "the listing gives the preview's size (cropped photos change shape)"
+chk "$(curl -s $B/media/$RK/look/$LK/p/$RP | $PY -c "import sys,io; from PIL import Image; print(Image.open(io.BytesIO(sys.stdin.buffer.read())).size)")" "(2048, 1365)" "previews are at most 2048 wide"
+chk "$(curl -s -o /dev/null -w '%{http_code} %{content_type}' $B/media/$RK/look/$LK/s/$RP)" "200 image/webp" "…with a small thumbnail"
+dv '{"recipe":{"version":1,"basic":{"exposure":0.4}}}' >/dev/null
+chk "$(curl -s $B/api/share/$RK | j '[(p.get("look") != "'$LK'", p.get("look_ready")) for p in d["photos"] if p["id"] == "'$RP'"]')" "[(True, None)]" "a newer edit makes the old preview stale"
 # 刪照片：紀錄和輸出的檔一起清
 C5=$(rt "{\"parent\":null,\"author\":\"阿明\",\"faces\":{\"faceaaaa\":$FA}}" | j 'd["head"]')
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/retouch/$C5/s/$RP)" 200 "render again after restoring"
@@ -640,6 +656,7 @@ curl -s -o /dev/null -H "$T" -H 'Content-Type: application/json' -d "{\"photo_id
 chk "$(ls $TMP/data/retouch/*/ | grep -c .)" 0 "deleting the photo removes its renders"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $RU)" 404 "and its history"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $DU)" 404 "and its colour history"
+chk "$(ls $TMP/data/looks/*/ 2>/dev/null | grep -c .)" 0 "and its edited previews"
 
 echo; echo "passed $pass, failed $fail"
 [ $fail -eq 0 ]

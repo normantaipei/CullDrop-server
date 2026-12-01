@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
@@ -88,7 +88,8 @@ UPLOAD_STALE_SEC = 6 * 3600   # 沒動靜的半成品上傳多久後清掉
 #       （engine 的照片 id 給 data: 開頭的網址就直接用那張圖，手機上還沒上傳的照片也能找）。app 的修容畫面要靠這幾樣
 #   6 = 調色紀錄（/api/share/{key}/develop/{photo_id}，要裝置 token）：app 的調色按「儲存」存在這裡，一筆一筆像 git；
 #       伺服器只保管配方，不照著算圖（調色只在手機上做）。
-#       修容多存每張臉的特徵點（存檔時帶 "landmarks"，讀紀錄時回 "landmarks"）：手動加的臉換一台裝置也能接著調，不用重找
+#       修容多存每張臉的特徵點（存檔時帶 "landmarks"，讀紀錄時回 "landmarks"）：手動加的臉換一台裝置也能接著調，不用重找。
+#       編輯後的預覽（/api/share/{key}/look/{photo_id}）：app 算好調色＋修容＋裁切的樣子傳上來，相簿清單用 "look" 告訴其他裝置
 SERVER_API = 6
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1228,13 +1229,17 @@ def manage_album(slug: str, request: Request, authorization: Optional[str] = Hea
     with db() as con:
         a = album_by_slug(con, slug)
         rows = con.execute(f"SELECT * FROM photos WHERE album_id=? {ORDER}", (a["id"],)).fetchall()
-        heads, developed = retouch_active(con, a["id"]), develop_active(con, a["id"])
+        heads, looks = retouch_active(con, a["id"]), looks_current(con, a["id"])
         photos = [photo_json(r) for r in rows]
         for p in photos:
             if p["id"] in heads:
                 p["retouch"] = heads[p["id"]]      # 修過：app 和返圖頁一樣改顯示 /media/<key>/retouch/<這筆>/…
-            if p["id"] in developed:
+            if p["id"] in looks:
                 p["develop"] = True                # 在 app 調過色（相簿上標示用；返圖頁不顯示調色）
+                p["look"] = looks[p["id"]][0]      # 編輯後的預覽該用哪一份；look_ready = 已經傳上來了
+                if looks[p["id"]][1]:
+                    p["look_ready"] = True
+                    p["look_w"], p["look_h"] = looks[p["id"]][2], looks[p["id"]][3]
         # retouch：這台有沒有開修容（和 /api/share 同一個格式；app 用它決定要不要出現「修容」）
         return {**album_json(con, a), "photos": photos, "cameras": camera_names(con),
                 "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_VERSION}"} if RETOUCH else None}
@@ -1423,6 +1428,7 @@ def delete_photo_rows(con, album_id: int, rows) -> int:
         con.execute("DELETE FROM develop_commits WHERE album_id=? AND photo_id=?", (album_id, photo_id))
         con.execute("DELETE FROM retouch_landmarks WHERE album_id=? AND photo_id=?", (album_id, photo_id))
         retouch_forget(album_id, photo_id)
+        look_forget(album_id, photo_id)
         deleted += 1
         # 還沒備份就刪的不用備了；已經在 NAS 的留著
         slug = con.execute("SELECT slug FROM albums WHERE id=?", (album_id,)).fetchone()["slug"]
@@ -1642,14 +1648,18 @@ def share_album(key: str):
         a, visible, title = share_view(con, key)
         rows = con.execute(f"SELECT * FROM photos WHERE album_id=? {ORDER}", (a["id"],)).fetchall()
         cams = camera_names(con)
-        heads, developed = retouch_active(con, a["id"]), develop_active(con, a["id"])
+        heads, looks = retouch_active(con, a["id"]), looks_current(con, a["id"])
     photos = [photo_json(r) for r in rows if visible is None or r["photo_id"] in visible]
     for p in photos:
         p.pop("creator", None)
         if p["id"] in heads:
             p["retouch"] = heads[p["id"]]      # 修過：返圖頁改顯示 /media/<key>/retouch/<這筆>/…
-        if p["id"] in developed:
+        if p["id"] in looks:
             p["develop"] = True                # 在 app 調過色（app 的相簿上標示用）
+            p["look"] = looks[p["id"]][0]      # 編輯後的預覽（app 用）：該用哪一份、傳上來了沒
+            if looks[p["id"]][1]:
+                p["look_ready"] = True
+                p["look_w"], p["look_h"] = looks[p["id"]][2], looks[p["id"]][3]
     used = {p["camera"] for p in photos}
     return {"title": title, "shoot_date": a["shoot_date"], "photos": photos, "people": [],
             "cameras": {k: v["name"] for k, v in cams.items() if k in used}, "live": False, "pending": 0, "updated_at": a["updated_at"],
@@ -2175,6 +2185,111 @@ async def retouch_restore(key: str, photo_id: str, request: Request):
 # 只有拿裝置 token 的 app 能讀寫（拿分享連結的人碰不到）。配方的內容伺服器不解讀，只限制大小。
 
 DEVELOP_MAX_BODY = 768 * 1024      # 筆刷遮罩的筆畫會讓配方變大
+LOOK_MAX_BODY = 12 * 1024 * 1024   # 編輯後的預覽（長邊 2048 的 JPG）
+LOOK_KINDS = {"p": ("jpg", PREVIEW_EDGE, "JPEG"), "t": ("webp", THUMB_EDGE, "WEBP"), "s": ("webp", SMALL_EDGE, "WEBP")}
+
+
+# ---------------------------------------------------------------- 編輯後的預覽（app 用）
+# 調色只在手機上算，伺服器做不出來；所以 app 存完編輯後，把算好的樣子（調色＋修容＋裁切，長邊 2048）傳上來，
+# 其他裝置的相簿縮圖、單張大圖就能顯示編輯後的樣子。
+# 一份預覽對應「調色最新那一筆 + 修容最新那一筆」：任何一邊又存了新的，舊的預覽就不算數（清單不再給），等有人重新傳。
+
+def look_id(develop: str, retouch_head: str) -> str:
+    """app 用同一個算法：編輯的狀態一樣，id 就一樣"""
+    return hashlib.sha256(f"develop:{develop}|retouch:{retouch_head}".encode()).hexdigest()[:12]
+
+
+def look_path(album_id: int, photo_id: str, look: str, kind: str) -> Path:
+    return DATA_DIR / "looks" / photo_id[:2] / f"{photo_id}_{album_id}_{look}_{kind}.{LOOK_KINDS[kind][0]}"
+
+
+def look_forget(album_id: int, photo_id: str, keep: str = ""):
+    folder = DATA_DIR / "looks" / photo_id[:2]
+    if not folder.is_dir():
+        return
+    for p in folder.glob(f"{photo_id}_{album_id}_*"):
+        if not keep or not p.name.startswith(f"{photo_id}_{album_id}_{keep}_"):
+            _unlink(p)
+
+
+def looks_current(con, album_id: int) -> dict:
+    """這本相簿裡有調色的照片 → (現在該用的預覽 id, 傳上來了沒, 預覽的寬, 高)。
+    裁過的照片比例和原圖不一樣：app 的相簿格子照預覽的比例排，才不會把裁好的圖又切掉一塊"""
+    heads = retouch_active(con, album_id)
+    out = {}
+    for photo_id, dev in develop_heads(con, album_id).items():
+        look = look_id(dev, heads.get(photo_id) or "")
+        path, size = look_path(album_id, photo_id, look, "p"), None
+        if path.exists():
+            try:
+                with Image.open(path) as im:      # 只讀檔頭
+                    size = im.size
+            except Exception:
+                size = None
+        out[photo_id] = (look, size is not None, *(size or (0, 0)))
+    return out
+
+
+@app.post("/api/share/{key}/look/{photo_id}")
+async def look_upload(key: str, photo_id: str, request: Request, develop: str = "", retouch_head: str = Query("", alias="retouch"),
+                      authorization: Optional[str] = Header(None)):
+    """傳編輯後的預覽（JPG，長邊 2048 以內）。?develop=<調色最新那一筆>&retouch=<修容最新那一筆，沒有就空的>：
+    要和伺服器現在的一樣，不然是舊的，回 409（別台裝置在這段時間又存了）。"""
+    require_device(request, authorization)
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > LOOK_MAX_BODY:
+        raise HTTPException(413, "資料太大")
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > LOOK_MAX_BODY:
+            raise HTTPException(413, "資料太大")
+    with db() as con:
+        a = develop_photo(con, key, photo_id)
+        dev = develop_heads(con, a["id"]).get(photo_id)
+        cur = retouch_active(con, a["id"]).get(photo_id) or ""
+    if not dev or dev != develop or cur != retouch_head:
+        raise HTTPException(409, "編輯已經有新的版本")
+    look = look_id(dev, cur)
+
+    def save():
+        import io
+        try:
+            with Image.open(io.BytesIO(bytes(buf))) as im:
+                im.load()
+                if im.format != "JPEG":
+                    raise ValueError("not jpeg")
+                im = im.convert("RGB")
+                for kind, (_, edge, fmt) in LOOK_KINDS.items():
+                    dst = look_path(a["id"], photo_id, look, kind)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    copy = im.copy()
+                    copy.thumbnail((edge, edge), Image.LANCZOS)
+                    tmp = dst.with_name(dst.name + ".tmp")
+                    if fmt == "JPEG":
+                        copy.save(tmp, "JPEG", quality=88, optimize=True, progressive=True)
+                    else:
+                        copy.save(tmp, "WEBP", quality=80, method=4)
+                    os.replace(tmp, dst)
+        except Exception:
+            raise HTTPException(400, "預覽圖讀不出來")
+        look_forget(a["id"], photo_id, keep=look)
+
+    await run_in_threadpool(save)
+    return {"look": look}
+
+
+@app.api_route("/media/{key}/look/{look}/{kind}/{photo_id}", methods=["GET", "HEAD"])
+def look_media(key: str, look: str, kind: str, photo_id: str):
+    """編輯後的預覽（p / t / s）。網址帶那一份的 id，內容永遠不變，可以放心快取。"""
+    if kind not in LOOK_KINDS or not COMMIT_RE.match(look) or not SHA_RE.match(photo_id):
+        raise HTTPException(404)
+    with db() as con:
+        a = develop_photo(con, key, photo_id)
+    path = look_path(a["id"], photo_id, look, kind)
+    if not path.exists():
+        raise HTTPException(404)
+    return FileResponse(path, media_type="image/jpeg" if kind == "p" else "image/webp", headers=IMMUTABLE)
 DEVELOP_KEEP = 100                 # 每張照片留最近幾筆
 
 
@@ -2188,19 +2303,23 @@ def develop_photo(con, key: str, photo_id: str):
     return a
 
 
-def develop_active(con, album_id: int) -> set:
-    """這本相簿裡現在有調色的照片（最新那一筆不是空的配方；還原成原圖之後就不算）。"""
-    rows = con.execute("SELECT d.photo_id, d.recipe FROM develop_commits d JOIN (SELECT photo_id, MAX(seq) AS m FROM develop_commits "
+def develop_heads(con, album_id: int) -> dict:
+    """這本相簿裡現在有調色的照片 → 最新那一筆的 id（最新那一筆是空的配方就不算：還原成原圖了）。"""
+    rows = con.execute("SELECT d.id, d.photo_id, d.recipe FROM develop_commits d JOIN (SELECT photo_id, MAX(seq) AS m FROM develop_commits "
                        "WHERE album_id=? GROUP BY photo_id) x ON d.photo_id=x.photo_id AND d.seq=x.m WHERE d.album_id=?", (album_id, album_id))
-    out = set()
+    out = {}
     for r in rows:
         try:
             recipe = json.loads(r["recipe"])
         except ValueError:
             continue
         if isinstance(recipe, dict) and any(k not in ("version", "source") for k in recipe):
-            out.add(r["photo_id"])
+            out[r["photo_id"]] = r["id"]
     return out
+
+
+def develop_active(con, album_id: int) -> set:
+    return set(develop_heads(con, album_id))
 
 
 def develop_json(con, album_id: int, photo_id: str) -> dict:
