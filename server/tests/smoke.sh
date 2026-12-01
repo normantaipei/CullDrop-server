@@ -168,7 +168,7 @@ R=$(curl -s -X PUT -H "$T" -H 'Content-Type: application/json' -d '{"name":"W","
 WK=$(echo $R | j 'd["share_key"]')
 
 echo "— 版本：app 靠它知道伺服器要不要更新"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 5 "api level reported"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 6 "api level reported"
 
 echo "— 人物同步：名字 → 照片，帶版本寫入"
 FT=$B/api/manage/albums/cos_2026/face-tags; T2="Authorization: Bearer tok2"
@@ -205,7 +205,7 @@ F1=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA1; F2=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA2
 fpost() { curl -s -o $TMP/fs.json -w '%{http_code}' -X POST -H "$1" -H 'Content-Type: application/json' -d "$2" $FS; }
 chk "$(curl -s -o /dev/null -w '%{http_code}' $FS)" 401 "face sync needs token"
 chk "$(curl -s -H "$T" $FS | j '(d["epoch"], d["seq"], d["more"], d["records"])')" "('', 0, False, [])" "empty at first"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 5 "api level 5 (reported)"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 6 "api level 6 (reported)"
 NOPE=$(printf 'f%.0s' {1..64})
 chk "$(fpost "$T" "{\"source\":\"one\",\"epoch\":\"\",\"people\":[{\"id\":\"$P1\",\"name\":\" Saki \",\"created\":1},{\"id\":\"bad\"}],\"scans\":[{\"photo\":\"$J2\",\"faces\":[{\"id\":\"$F1\",\"person\":\"$P1\",\"vector\":\"AAEC\",\"box\":[0.1,0.2,0.3,0.4]},{\"id\":\"$F2\",\"person\":\"nope\"}]},{\"photo\":\"$NOPE\",\"faces\":[]}]}")" 200 "first scan accepted"
 EPF=$(j 'd["epoch"]' < $TMP/fs.json)
@@ -333,7 +333,7 @@ R=$(curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Conte
 chk "$(echo $R | j 'd["album"]')" "2026_11_15_殘星會" "chinese album name kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["tags"]')" "['人像', 'AI_VISION']" "chinese tags kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["creator"]')" "諾曼" "chinese creator kept"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 5 "api level 5"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 6 "api level 6"
 # 舊版 app 造成的分裂：同一場被拆成兩本，用工具併回來
 SZ=$(stat -f %z $TMP/zh8.jpg)
 curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Content-Range: bytes 0-$((SZ-1))/$SZ" \
@@ -593,12 +593,49 @@ x0, y0, x1, y1 = ImageChops.difference(a, b).point(lambda v: 255 if v > 24 else 
 print(470 <= x0 <= 500 and 300 <= y0 <= 340 and 700 <= x1 <= 730 and 620 <= y1 <= 660)")" "True" "render with body prims: only the body area moves"
 chk "$(rtc '{"author":"x","faces":{"facecccc":{"box":[0.45,0.1,0.55,0.25],"body":[["c",0.5,0.3,0.5,0.5,0.1,-0.9,0.04,0.04]]}}}')" 400 "body prim out of range → 400"
 rt "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
+echo "— 修容的特徵點：跟著存檔帶上來、讀紀錄時回來、格式不對的略過、只留現在有修的臉"
+# 這一段的寫入算在另一個來源 IP 上：整份測試的修容寫入已經接近每分鐘的上限
+rtl() { curl -s -H 'X-Forwarded-For: 10.7.7.7' -H 'Content-Type: application/json' -d "$1" ${2:-$RU}; }
+rtlc() { curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.7.7.7' -H 'Content-Type: application/json' -d "$1" ${2:-$RU}; }
+LM=$($PY -c "import json; print(json.dumps([round(0.45 + 0.1 * (i % 7) / 7, 6) if i % 2 == 0 else round(0.1 + 0.15 * (i % 11) / 11, 6) for i in range(956)]))")
+C8=$(rtl "{\"parent\":$(curl -s $RU | j 'json.dumps(d["head"])'),\"author\":\"阿明\",\"faces\":{\"faceaaaa\":$FA},\"landmarks\":{\"faceaaaa\":$LM,\"facezzzz\":$LM,\"faceshort\":[0.1,0.2]}}" | j 'd["head"]')
+chk "$(curl -s $RU | j '(sorted(d["landmarks"]), len(d["landmarks"]["faceaaaa"]), d["landmarks"]["faceaaaa"][:2])')" "(['faceaaaa'], 956, [0.45, 0.113636])" "landmarks come back for faces that are retouched, and only those"
+chk "$(curl -s "$RU?head=$C8" | j 'd.get("landmarks")')" None "polling with nothing new does not resend them"
+# 補傳：有這個功能之前存的臉沒有特徵點，誰打開照片認得它就補上（不多一筆紀錄，已經有的不蓋）
+LM2=$($PY -c "import json; print(json.dumps([0.7 if i % 2 == 0 else 0.25 for i in range(956)]))")
+chk "$(rtl "{\"landmarks\":{\"faceaaaa\":$LM2,\"facenone\":$LM2}}" $RU/landmarks | j '(d["added"], d["known"])')" "(0, ['faceaaaa'])" "backfill never overwrites what the saver sent, and ignores faces that are not retouched"
+FB2='{"box":[0.6,0.2,0.8,0.4],"params":{"slim":40},"prims":[["m",0.7,0.3,0.08,0.01,0]]}'
+C9=$(rtl "{\"parent\":\"$C8\",\"author\":\"阿明\",\"faces\":{\"facebbbb\":$FB2}}" | j 'd["head"]')
+chk "$(curl -s $RU | j 'sorted(d["landmarks"])')" "['faceaaaa']" "a face saved without landmarks has none yet"
+chk "$(rtl "{\"landmarks\":{\"facebbbb\":$LM2}}" $RU/landmarks | j '(d["added"], d["known"])')" "(1, ['faceaaaa', 'facebbbb'])" "backfill adds the missing one"
+chk "$(curl -s $RU | j '(d["head"] == "'$C9'", len(d["commits"]) , d["landmarks"]["facebbbb"][:2])' | sed 's/, [0-9]*, /, N, /')" "(True, N, [0.7, 0.25])" "…without making a commit"
+chk "$(rtlc '{"landmarks":{"facebbbb":[1,2,3]}}' $RU/landmarks)" 200 "a malformed entry is skipped, not an error"
+rtl "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
+chk "$(curl -s $RU | j 'd["landmarks"]')" "{}" "a face that is no longer retouched has none"
+chk "$(rtl "{\"commit\":\"$C8\",\"author\":\"阿明\"}" $RU/restore | j 'len(d["landmarks"].get("faceaaaa", []))')" 956 "restoring the face brings its landmarks back"
+rtl "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
+echo "— 調色紀錄（app 用）：要裝置 token、存一筆、一樣的不重複、還原、刪照片一起清"
+DU=$B/api/share/$RK/develop/$RP
+dv() { curl -s -H "$T" -H 'Content-Type: application/json' -d "$1" "${2:-$DU}"; }
+chk "$(curl -s -o /dev/null -w '%{http_code}' $DU)" 401 "develop history needs the device token"
+chk "$(curl -s -H "$T" $DU | j 'len(d["commits"])')" 0 "no colour history yet"
+D1=$(dv '{"recipe":{"version":1,"basic":{"exposure":0.5}}}' | j 'd["commits"][0]["id"]')
+chk "${#D1}" 12 "saving a recipe makes a commit"
+chk "$(dv '{"recipe":{"version":1,"basic":{"exposure":0.5}}}' | j 'len(d["commits"])')" 1 "saving the same recipe again adds nothing"
+chk "$(dv '{"recipe":{"version":1,"basic":{"exposure":0.5,"contrast":20},"curve":{"rgb":[0,0,0.5,0.6,1,1]}}}' | j '(len(d["commits"]), d["commits"][0]["recipe"]["basic"]["contrast"], d["commits"][0]["kind"])')" "(2, 20, 'edit')" "a second commit, newest first"
+chk "$(dv "{\"commit\":\"$D1\"}" $DU/restore | j '(len(d["commits"]), d["commits"][0]["kind"], d["commits"][0]["ref"] == "'$D1'", d["commits"][0]["recipe"]["basic"])')" "(3, 'restore', True, {'exposure': 0.5})" "restoring is a commit of its own"
+chk "$(dv '{"commit":null}' $DU/restore | j '(len(d["commits"]), d["commits"][0]["recipe"])')" "(4, {})" "restore to the original = an empty recipe"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"commit":"000000000000"}' $DU/restore)" 404 "unknown commit → 404"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":[1,2]}' $DU)" 400 "a recipe must be an object"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/share/nokey/develop/$RP)" 404 "unknown share key → 404"
+chk "$(curl -s -H "$T" $DU | j 'd["commits"][0]["device"] != ""')" True "the commit records which device saved it"
 # 刪照片：紀錄和輸出的檔一起清
 C5=$(rt "{\"parent\":null,\"author\":\"阿明\",\"faces\":{\"faceaaaa\":$FA}}" | j 'd["head"]')
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/retouch/$C5/s/$RP)" 200 "render again after restoring"
 curl -s -o /dev/null -H "$T" -H 'Content-Type: application/json' -d "{\"photo_ids\":[\"$RP\"]}" $B/api/manage/albums/retouch_test/delete-photos
 chk "$(ls $TMP/data/retouch/*/ | grep -c .)" 0 "deleting the photo removes its renders"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $RU)" 404 "and its history"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $DU)" 404 "and its colour history"
 
 echo; echo "passed $pass, failed $fail"
 [ $fail -eq 0 ]

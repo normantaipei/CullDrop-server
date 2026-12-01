@@ -1826,9 +1826,21 @@
       return { status: r.status, data };
     }
 
+    // 特徵點跟著修容紀錄存在伺服器（每張臉 478 點，攤平成 [x0, y0, x1, y1, …]）：
+    // 別人手動加的臉，這邊自動找不一定找得到；有存就直接拿來用，哪一台都能接著調
+    const LANDMARKS = 478;
+    const flatten = (lm) => lm.flatMap((p) => [r6(p[0]), r6(p[1])]);
+    function unflatten(flat) {
+      if (!Array.isArray(flat) || flat.length !== LANDMARKS * 2) return null;
+      const lm = [];
+      for (let i = 0; i < flat.length; i += 2) lm.push([flat[i], flat[i + 1]]);
+      return lm;
+    }
+
     /** 套用伺服器上的最新狀態。keepMine：我正在改、還沒存的臉不要蓋掉（存的時候伺服器會合併，撞到再問） */
     function applyRemote(data, keepMine) {
-      const mine = keepMine ? dirtyFaces() : [];
+      const mine = keepMine ? dirtyFaces() : [], known = data.landmarks || {};
+      S.sent = new Set(Object.keys(known));      // 伺服器上已經有特徵點的臉
       S.head = data.head; S.commits = data.commits || [];
       for (const c of S.commits) Object.assign(S.boxes, c.boxes);
       const remote = { ...data.state };
@@ -1840,19 +1852,30 @@
         if (r) {
           if (S.sel === f.id) S.sel = id;
           f.id = id; f.saved = r; f.by = r.by || "";
+          if (!f.lm) f.lm = unflatten(known[id]);
           delete remote[id];
         } else { f.saved = null; f.by = ""; }
         fromSaved(f);
       }
       for (const [id, r] of Object.entries(remote)) {     // 我這邊沒找到、別人手動加的臉
-        const f = { id, lm: null, box: r.box, saved: r, by: r.by || "" };
+        const f = { id, lm: unflatten(known[id]), box: r.box, saved: r, by: r.by || "" };
         fromSaved(f);
         S.faces.push(f);
-        locate(id);
+        if (!f.lm) locate(id);        // 舊紀錄沒存特徵點：照位置補找一次
       }
       if (!mine.length) S.parent = S.head;
       onChange(Object.keys(data.state || {}).length ? S.head : null);
       remesh(); refresh();
+      backfill();
+    }
+
+    /** 有這個功能之前存的臉，伺服器上沒有特徵點：這裡認得那張臉就順手補上（不多一筆紀錄），之後別台裝置不用再找 */
+    async function backfill() {
+      const landmarks = {};
+      for (const f of S.faces) if (f.saved && f.lm && f.lm.length === LANDMARKS && !(S.sent && S.sent.has(f.id))) landmarks[f.id] = flatten(f.lm);
+      if (!Object.keys(landmarks).length) return;
+      for (const id of Object.keys(landmarks)) S.sent.add(id);       // 先記著：失敗也不要一直重送，下次開再補
+      try { await post(`${api}/landmarks`, { landmarks }); } catch {}
     }
 
     /** 幫沒有特徵點的臉（別人手動加的）補找一次 */
@@ -1899,10 +1922,12 @@
       if (!name) return;
       const faces = {};
       for (const f of dirty) faces[f.id] = edited(f) ? { box: f.box, params: f.params, prims: f.prims, body: f.bprims, shapes: f.shapes, layers: f.layers } : null;
+      const landmarks = {};
+      for (const f of dirty) if (edited(f) && f.lm && f.lm.length === LANDMARKS) landmarks[f.id] = flatten(f.lm);
       S.busy = true; setStatus(t("儲存中…")); refresh();
       try {
         const used = dirty.find((f) => f.preset), note = used ? t("一鍵美顏：{name}", { name: t(used.preset.name) }) : "";
-        const { status: code, data } = await post(api, { parent: S.parent, author: name, message: msgIn.value.trim() || note, faces, force: !!force });
+        const { status: code, data } = await post(api, { parent: S.parent, author: name, message: msgIn.value.trim() || note, faces, landmarks, force: !!force });
         if (!S.alive) return;
         S.busy = false;
         if (code === 200) { msgIn.value = ""; applyRemote(data, false); toast(t("已儲存")); }
@@ -2106,6 +2131,7 @@
         else S.faces.push({ id: newId(), lm, box, ...blank(), saved: null, by: "" });
       }
       for (const f of S.faces) if (!f.lm) await locate(f.id);
+      backfill();
       toast(S.faces.length ? t("找到 {n} 張臉", { n: S.faces.length }) : "");
       refresh();
     })();

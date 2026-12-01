@@ -30,6 +30,7 @@ import hmac
 import html
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -85,7 +86,10 @@ UPLOAD_STALE_SEC = 6 * 3600   # 沒動靜的半成品上傳多久後清掉
 #   5 = 修容收身體的元件（每張臉多一份 body，元件多了 "c"、"e" 兩種）和沿線推（"l"：一條折線，臉的輪廓類滑桿用它）；
 #       返圖頁的 retouch.js 匯出 CulldropRetouch.engine，app 在看不見的網頁裡載入它，用同一套模型找臉、骨架、脖子、身體皮膚
 #       （engine 的照片 id 給 data: 開頭的網址就直接用那張圖，手機上還沒上傳的照片也能找）。app 的修容畫面要靠這幾樣
-SERVER_API = 5
+#   6 = 調色紀錄（/api/share/{key}/develop/{photo_id}，要裝置 token）：app 的調色按「儲存」存在這裡，一筆一筆像 git；
+#       伺服器只保管配方，不照著算圖（調色只在手機上做）。
+#       修容多存每張臉的特徵點（存檔時帶 "landmarks"，讀紀錄時回 "landmarks"）：手動加的臉換一台裝置也能接著調，不用重找
+SERVER_API = 6
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 SLUG_RE = re.compile(r"^[\w.\-]{1,100}$")
@@ -259,6 +263,26 @@ CREATE TABLE IF NOT EXISTS retouch_commits (   -- 修容紀錄：存一次一筆
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS retouch_commits_photo ON retouch_commits(album_id, photo_id, seq);
+CREATE TABLE IF NOT EXISTS retouch_landmarks (  -- 修過的每張臉的特徵點（MediaPipe 478 點），每張臉只留最新一份。
+    album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,   -- 畫圖用不到（紀錄裡已經有算好的元件）；
+    photo_id TEXT NOT NULL,                                              -- 是給別台裝置「接著調」用的：手動加的臉自動找不一定找得到
+    face_id TEXT NOT NULL,
+    points TEXT NOT NULL,            -- [x0, y0, x1, y1, …]，等比座標
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (album_id, photo_id, face_id)
+);
+CREATE TABLE IF NOT EXISTS develop_commits (   -- 調色紀錄：app 存一次一筆。每筆是當時的整份配方（app 的 DevelopRecipe，伺服器不解讀）
+    id TEXT PRIMARY KEY,             -- 內容雜湊的前 12 碼
+    album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    photo_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,            -- 這張照片的第幾筆；最大的那一筆就是現在用的
+    device TEXT NOT NULL DEFAULT '', -- 哪一台裝置存的
+    kind TEXT NOT NULL DEFAULT 'edit',   -- edit / restore
+    ref TEXT,                        -- restore：還原到哪一筆（NULL = 原圖）
+    recipe TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS develop_commits_photo ON develop_commits(album_id, photo_id, seq);
 CREATE TABLE IF NOT EXISTS retouch_heads (     -- 每張照片現在用哪一筆
     album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
     photo_id TEXT NOT NULL,
@@ -1394,6 +1418,8 @@ def delete_photo_rows(con, album_id: int, rows) -> int:
         con.execute("DELETE FROM photos WHERE id=?", (pk,))
         con.execute("DELETE FROM retouch_commits WHERE album_id=? AND photo_id=?", (album_id, photo_id))
         con.execute("DELETE FROM retouch_heads WHERE album_id=? AND photo_id=?", (album_id, photo_id))
+        con.execute("DELETE FROM develop_commits WHERE album_id=? AND photo_id=?", (album_id, photo_id))
+        con.execute("DELETE FROM retouch_landmarks WHERE album_id=? AND photo_id=?", (album_id, photo_id))
         retouch_forget(album_id, photo_id)
         deleted += 1
         # 還沒備份就刪的不用備了；已經在 NAS 的留著
@@ -1911,7 +1937,42 @@ def retouch_json(con, album_id: int, photo_id: str) -> dict:
         # boxes：這一筆裡每張臉的位置。臉後來被重設、不在最新狀態裡了，返圖頁還是認得出紀錄講的是哪一張
         commits.append({"id": r["id"], "parent": r["parent"], "seq": r["seq"], "author": r["author"], "message": r["message"], "kind": r["kind"],
                         "ref": r["ref"], "changed": json.loads(r["changed"]), "params": summary.get("p", {}), "boxes": summary.get("b", {}), "at": r["created_at"]})
-    return {"head": head, "state": state, "commits": commits}
+    # 特徵點：只回現在還修著的臉的。別台裝置拿到就能直接調那張臉，不用自己再找一次
+    landmarks = {r["face_id"]: json.loads(r["points"]) for r in
+                 con.execute("SELECT face_id, points FROM retouch_landmarks WHERE album_id=? AND photo_id=?", (album_id, photo_id)) if r["face_id"] in state}
+    return {"head": head, "state": state, "commits": commits, "landmarks": landmarks}
+
+
+RETOUCH_LANDMARKS = 478            # MediaPipe Face Landmarker 的點數（含虹膜）
+
+
+def retouch_landmarks_clean(raw, aspect: float) -> dict:
+    """存檔時帶來的特徵點：{臉 id: [x0, y0, …]}。格式不對的那幾張直接略過（不因為它讓整次存檔失敗）。"""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for fid, pts in list(raw.items())[:retouch.MAX_FACES]:
+        if not isinstance(fid, str) or not retouch.FACE_ID_RE.match(fid) or not isinstance(pts, list) or len(pts) != RETOUCH_LANDMARKS * 2:
+            continue
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in pts):
+            continue
+        if not all(-1 <= pts[i] <= 2 and -1 <= pts[i + 1] <= aspect + 1 for i in range(0, len(pts), 2)):
+            continue
+        out[fid] = [round(float(v), 6) for v in pts]
+    return out
+
+
+def retouch_landmarks_put(con, album_id: int, photo_id: str, landmarks: dict, state: dict, only_missing: bool = False) -> int:
+    """記下這幾張臉的特徵點，回傳記了幾張。only_missing：已經有的不蓋（補舊資料用，存檔的人那一份才算數）。"""
+    now, n = time.time(), 0
+    tail = "DO NOTHING" if only_missing else "DO UPDATE SET points=excluded.points, updated_at=excluded.updated_at"
+    for fid, pts in landmarks.items():
+        if fid in state:          # 只記現在有修的臉
+            cur = con.execute("INSERT INTO retouch_landmarks (album_id, photo_id, face_id, points, updated_at) VALUES (?,?,?,?,?) "
+                              f"ON CONFLICT(album_id, photo_id, face_id) {tail}",
+                              (album_id, photo_id, fid, json.dumps(pts, separators=(",", ":")), now))
+            n += cur.rowcount if cur.rowcount > 0 else 0
+    return n
 
 
 def retouch_add(con, album_id: int, photo_id: str, parent, author: str, message: str, kind: str, ref, changed: list, state: dict) -> str:
@@ -2028,6 +2089,7 @@ def _retouch_save(key: str, photo_id: str, body: dict):
             raise HTTPException(400, "修容資料格式錯誤")
         if changed:
             head = retouch_add(con, a["id"], photo_id, head, author, message, "edit", None, changed, state)
+        retouch_landmarks_put(con, a["id"], photo_id, retouch_landmarks_clean(body.get("landmarks"), r["height"] / r["width"]), state)
         out = retouch_json(con, a["id"], photo_id)
         album_id = a["id"]
     if changed:
@@ -2074,14 +2136,132 @@ async def _retouch_write(handler, key: str, photo_id: str, request: Request):
 @app.post("/api/share/{key}/retouch/{photo_id}")
 async def retouch_save(key: str, photo_id: str, request: Request):
     """存一筆。body：{"parent": 開始改時的那一筆, "author": 名字, "message": 說明, "faces": {臉 id: 臉 或 null}, "force": 撞到時用我的}。
-    faces 只放這次動的臉；別人在這段時間改的其他臉會自動併進來。同一張臉兩邊都改了回 409，讓使用者決定。"""
+    faces 只放這次動的臉；別人在這段時間改的其他臉會自動併進來。同一張臉兩邊都改了回 409，讓使用者決定。
+    可以多帶 "landmarks": {臉 id: [x0, y0, …（478 點）]}：這幾張臉的特徵點，之後讀紀錄時原樣回來。"""
     return await _retouch_write(_retouch_save, key, photo_id, request)
+
+
+def _retouch_landmarks(key: str, photo_id: str, body: dict):
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        a, r = retouch_photo(con, key, photo_id)
+        if not r["width"] or not r["height"]:
+            raise HTTPException(400, "修容資料格式錯誤")
+        _, state = retouch_head(con, a["id"], photo_id)
+        added = retouch_landmarks_put(con, a["id"], photo_id, retouch_landmarks_clean(body.get("landmarks"), r["height"] / r["width"]), state, only_missing=True)
+        rows = con.execute("SELECT face_id FROM retouch_landmarks WHERE album_id=? AND photo_id=?", (a["id"], photo_id)).fetchall()
+    return 200, {"added": added, "known": sorted(x["face_id"] for x in rows if x["face_id"] in state)}
+
+
+@app.post("/api/share/{key}/retouch/{photo_id}/landmarks")
+async def retouch_landmarks(key: str, photo_id: str, request: Request):
+    """補特徵點，不多一筆紀錄。body：{"landmarks": {臉 id: [x0, y0, …（478 點）]}}。
+    只收現在有修、而且還沒有特徵點的臉（有這個功能之前存的）：誰打開照片、認得那張臉，就順手補上，之後別台裝置不用再找。"""
+    return await _retouch_write(_retouch_landmarks, key, photo_id, request)
 
 
 @app.post("/api/share/{key}/retouch/{photo_id}/restore")
 async def retouch_restore(key: str, photo_id: str, request: Request):
     """還原到某一筆（commit: null = 原圖）。不刪紀錄：還原本身也是一筆，之後還能再還原回來。"""
     return await _retouch_write(_retouch_restore, key, photo_id, request)
+
+
+# ---------------------------------------------------------------- 調色紀錄（app 用）
+# 調色只在 app 上做；伺服器只幫忙保管「配方」的紀錄，讓換一台裝置、重裝 app 之後還在，也能看舊的版本、還原。
+# 只有拿裝置 token 的 app 能讀寫（拿分享連結的人碰不到）。配方的內容伺服器不解讀，只限制大小。
+
+DEVELOP_MAX_BODY = 768 * 1024      # 筆刷遮罩的筆畫會讓配方變大
+DEVELOP_KEEP = 100                 # 每張照片留最近幾筆
+
+
+def develop_photo(con, key: str, photo_id: str):
+    if not SHA_RE.match(photo_id):
+        raise HTTPException(404, "沒有這張照片")
+    a, visible, _ = share_view(con, key)
+    r = con.execute("SELECT id FROM photos WHERE album_id=? AND photo_id=?", (a["id"], photo_id)).fetchone()
+    if not r or (visible is not None and photo_id not in visible):
+        raise HTTPException(404, "沒有這張照片")
+    return a
+
+
+def develop_json(con, album_id: int, photo_id: str) -> dict:
+    rows = con.execute("SELECT id, kind, ref, recipe, device, created_at FROM develop_commits WHERE album_id=? AND photo_id=? ORDER BY seq DESC",
+                       (album_id, photo_id)).fetchall()
+    return {"commits": [{"id": r["id"], "at": r["created_at"], "kind": r["kind"], "ref": r["ref"], "device": r["device"],
+                         "recipe": json.loads(r["recipe"])} for r in rows]}
+
+
+def develop_add(con, album_id: int, photo_id: str, device: str, kind: str, ref, recipe: dict) -> bool:
+    """加一筆。和現在那一筆的配方一樣就不加，回傳有沒有加。"""
+    body = json.dumps(recipe, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    last = con.execute("SELECT seq, recipe FROM develop_commits WHERE album_id=? AND photo_id=? ORDER BY seq DESC LIMIT 1", (album_id, photo_id)).fetchone()
+    if last and last["recipe"] == body:
+        return False
+    now, seq = time.time(), (last["seq"] if last else 0) + 1
+    commit = hashlib.sha256(f"{album_id}\n{photo_id}\n{seq}\n{now}\n{body}".encode()).hexdigest()[:12]
+    con.execute("INSERT INTO develop_commits (id, album_id, photo_id, seq, device, kind, ref, recipe, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (commit, album_id, photo_id, seq, device, kind, ref, body, now))
+    con.execute("DELETE FROM develop_commits WHERE album_id=? AND photo_id=? AND seq<=?", (album_id, photo_id, seq - DEVELOP_KEEP))
+    return True
+
+
+async def develop_body(request: Request) -> dict:
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > DEVELOP_MAX_BODY:
+        raise HTTPException(413, "資料太大")
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf += chunk
+        if len(buf) > DEVELOP_MAX_BODY:
+            raise HTTPException(413, "資料太大")
+    try:
+        body = json.loads(bytes(buf) or b"{}")
+    except ValueError:
+        raise HTTPException(400, "調色資料格式錯誤")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "調色資料格式錯誤")
+    return body
+
+
+@app.get("/api/share/{key}/develop/{photo_id}")
+def develop_get(key: str, photo_id: str, request: Request, authorization: Optional[str] = Header(None)):
+    """這張照片的調色紀錄，新的在前；第一筆就是現在用的配方。沒存過是空的。"""
+    require_device(request, authorization)
+    with db() as con:
+        a = develop_photo(con, key, photo_id)
+        return develop_json(con, a["id"], photo_id)
+
+
+@app.post("/api/share/{key}/develop/{photo_id}")
+async def develop_save(key: str, photo_id: str, request: Request, authorization: Optional[str] = Header(None)):
+    """存一筆。body：{"recipe": 整份配方}。和現在存著的一樣就不會多一筆。回傳存完的紀錄。"""
+    device = require_device(request, authorization)
+    body = await develop_body(request)
+    recipe = body.get("recipe")
+    if not isinstance(recipe, dict):
+        raise HTTPException(400, "調色資料格式錯誤")
+    with db() as con:
+        a = develop_photo(con, key, photo_id)
+        develop_add(con, a["id"], photo_id, device, "edit", None, recipe)
+        return develop_json(con, a["id"], photo_id)
+
+
+@app.post("/api/share/{key}/develop/{photo_id}/restore")
+async def develop_restore(key: str, photo_id: str, request: Request, authorization: Optional[str] = Header(None)):
+    """還原到某一筆（commit: null = 原圖，也就是空的配方）。不刪紀錄：還原本身也是一筆。"""
+    device = require_device(request, authorization)
+    body = await develop_body(request)
+    commit = _retouch_commit_id(body.get("commit"))
+    with db() as con:
+        a = develop_photo(con, key, photo_id)
+        recipe = {}
+        if commit is not None:
+            row = con.execute("SELECT recipe FROM develop_commits WHERE id=? AND album_id=? AND photo_id=?", (commit, a["id"], photo_id)).fetchone()
+            if not row:
+                raise HTTPException(404, "找不到這筆調色紀錄")
+            recipe = json.loads(row["recipe"])
+        develop_add(con, a["id"], photo_id, device, "restore", commit, recipe)
+        return develop_json(con, a["id"], photo_id)
 
 
 @app.api_route("/media/{key}/retouch/{commit}/{kind}/{photo_id}", methods=["GET", "HEAD"])
