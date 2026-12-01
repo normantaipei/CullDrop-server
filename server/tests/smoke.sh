@@ -629,6 +629,10 @@ chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: applicat
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":[1,2]}' $DU)" 400 "a recipe must be an object"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/share/nokey/develop/$RP)" 404 "unknown share key → 404"
 chk "$(curl -s -H "$T" $DU | j 'd["commits"][0]["device"] != ""')" True "the commit records which device saved it"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("develop") for p in d["photos"] if p["id"] == "'$RP'"]')" "[None]" "restored to the original: not marked as colour-edited"
+dv '{"recipe":{"version":1,"basic":{"exposure":0.2}}}' >/dev/null
+chk "$(curl -s $B/api/share/$RK | j '[p.get("develop") for p in d["photos"] if p["id"] == "'$RP'"]')" "[True]" "the album marks photos with colour edits"
+chk "$(curl -s -H "$T" $B/api/manage/albums/retouch_test | j '[p.get("develop") for p in d["photos"] if p["id"] == "'$RP'"]')" "[True]" "…in the manage listing too"
 # 刪照片：紀錄和輸出的檔一起清
 C5=$(rt "{\"parent\":null,\"author\":\"阿明\",\"faces\":{\"faceaaaa\":$FA}}" | j 'd["head"]')
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/retouch/$C5/s/$RP)" 200 "render again after restoring"

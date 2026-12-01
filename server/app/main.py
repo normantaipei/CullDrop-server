@@ -1228,11 +1228,13 @@ def manage_album(slug: str, request: Request, authorization: Optional[str] = Hea
     with db() as con:
         a = album_by_slug(con, slug)
         rows = con.execute(f"SELECT * FROM photos WHERE album_id=? {ORDER}", (a["id"],)).fetchall()
-        heads = retouch_active(con, a["id"])
+        heads, developed = retouch_active(con, a["id"]), develop_active(con, a["id"])
         photos = [photo_json(r) for r in rows]
         for p in photos:
             if p["id"] in heads:
                 p["retouch"] = heads[p["id"]]      # 修過：app 和返圖頁一樣改顯示 /media/<key>/retouch/<這筆>/…
+            if p["id"] in developed:
+                p["develop"] = True                # 在 app 調過色（相簿上標示用；返圖頁不顯示調色）
         # retouch：這台有沒有開修容（和 /api/share 同一個格式；app 用它決定要不要出現「修容」）
         return {**album_json(con, a), "photos": photos, "cameras": camera_names(con),
                 "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_VERSION}"} if RETOUCH else None}
@@ -1640,12 +1642,14 @@ def share_album(key: str):
         a, visible, title = share_view(con, key)
         rows = con.execute(f"SELECT * FROM photos WHERE album_id=? {ORDER}", (a["id"],)).fetchall()
         cams = camera_names(con)
-        heads = retouch_active(con, a["id"])
+        heads, developed = retouch_active(con, a["id"]), develop_active(con, a["id"])
     photos = [photo_json(r) for r in rows if visible is None or r["photo_id"] in visible]
     for p in photos:
         p.pop("creator", None)
         if p["id"] in heads:
             p["retouch"] = heads[p["id"]]      # 修過：返圖頁改顯示 /media/<key>/retouch/<這筆>/…
+        if p["id"] in developed:
+            p["develop"] = True                # 在 app 調過色（app 的相簿上標示用）
     used = {p["camera"] for p in photos}
     return {"title": title, "shoot_date": a["shoot_date"], "photos": photos, "people": [],
             "cameras": {k: v["name"] for k, v in cams.items() if k in used}, "live": False, "pending": 0, "updated_at": a["updated_at"],
@@ -2182,6 +2186,21 @@ def develop_photo(con, key: str, photo_id: str):
     if not r or (visible is not None and photo_id not in visible):
         raise HTTPException(404, "沒有這張照片")
     return a
+
+
+def develop_active(con, album_id: int) -> set:
+    """這本相簿裡現在有調色的照片（最新那一筆不是空的配方；還原成原圖之後就不算）。"""
+    rows = con.execute("SELECT d.photo_id, d.recipe FROM develop_commits d JOIN (SELECT photo_id, MAX(seq) AS m FROM develop_commits "
+                       "WHERE album_id=? GROUP BY photo_id) x ON d.photo_id=x.photo_id AND d.seq=x.m WHERE d.album_id=?", (album_id, album_id))
+    out = set()
+    for r in rows:
+        try:
+            recipe = json.loads(r["recipe"])
+        except ValueError:
+            continue
+        if isinstance(recipe, dict) and any(k not in ("version", "source") for k in recipe):
+            out.add(r["photo_id"])
+    return out
 
 
 def develop_json(con, album_id: int, photo_id: str) -> dict:
