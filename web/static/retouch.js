@@ -1970,11 +1970,24 @@
       setStatus(""); refresh();
     }
 
-    async function restore(id) {
+    /** 頁內的確認框（不用原生 confirm：iOS WebView、無頭瀏覽器會把整頁卡住，也和其他對話框長得不一樣） */
+    function ask(msg, okLabel, then) {
+      dialog.textContent = "";
+      const box = el("div", "rt-dialog-box"), actions = el("div", "rt-dialog-actions");
+      const cancel = el("button", "rt-btn", t("取消")), ok = el("button", "rt-btn rt-primary", okLabel);
+      cancel.onclick = () => { dialog.hidden = true; };
+      ok.onclick = () => { dialog.hidden = true; then(); };
+      actions.append(cancel, ok);
+      box.append(el("p", "", msg), actions);
+      dialog.append(box); dialog.hidden = false;
+      ok.focus();
+    }
+
+    async function restore(id, sure = false) {
       if (S.busy) return;
-      const name = author(() => restore(id));
+      const name = author(() => restore(id, sure));
       if (!name) return;
-      if (dirtyFaces().length && !confirm(t("還沒儲存的修改會不見，確定要還原？"))) return;
+      if (!sure && dirtyFaces().length) { ask(t("還沒儲存的修改會不見，確定要還原？"), t("還原到這版"), () => restore(id, true)); return; }
       S.busy = true; setStatus(t("還原中…")); refresh();
       try {
         const { status: code, data } = await post(`${api}/restore`, { commit: id, author: name });
@@ -2078,8 +2091,8 @@
 
     onMaskReady = () => { if (S.alive) { S.painted.clear(); remesh(); } };      // 別人存的身體遮罩解碼好了：重畫
 
-    function close() {
-      if (dirtyFaces().length && !confirm(t("還沒儲存的修改會不見，確定離開？"))) return;
+    function close(sure = false) {
+      if (sure !== true && dirtyFaces().length) { ask(t("還沒儲存的修改會不見，確定離開？"), t("離開"), () => close(true)); return; }
       S.alive = false; current = null; onMaskReady = null;
       clearInterval(pollTimer);
       observer.disconnect();
@@ -2088,7 +2101,7 @@
       root.remove();
       document.body.classList.remove("rt-open");
     }
-    back.onclick = close;
+    back.onclick = () => close();
     const onKey = (e) => {
       e.stopPropagation();          // 編輯器開著時，底下燈箱的方向鍵、Esc 不要動
       const typing = e.target instanceof Element && !!e.target.closest("input:not([type=range])");      // 正在打名字或說明
