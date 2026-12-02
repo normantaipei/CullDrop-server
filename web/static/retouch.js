@@ -400,7 +400,9 @@
       [(1 + 0.06 * warm) * (1 + 0.05 * rosy), 1 - 0.025 * rosy, (1 - 0.06 * warm) * (1 + 0.01 * rosy)], 1 - 0.06 * Math.max(whiten, 0) + 0.1 * rosy];
     if (whiten || warm || rosy) {
       const [inc, exc] = skin();
-      layers.push(["color", inc, exc, ...R(0.06 * s, tone[0]), R(...tone[1]), [0, 0, 0], ...R(tone[2], 0, 0)]);
+      // 臉的輪廓在下巴底下沒有天然的邊（脖子也是皮膚），調得越重色差越明顯：羽化跟著強度放寬，最重時約 2 倍
+      const strong = Math.max(Math.abs(whiten), Math.abs(warm), Math.abs(rosy));
+      layers.push(["color", inc, exc, ...R(Math.min(0.1, 0.06 * s * (1 + strong)), tone[0]), R(...tone[1]), [0, 0, 0], ...R(tone[2], 0, 0)]);
     }
     // 身體：把露出來的皮膚拉到和臉一樣的顏色（統一），或整個調亮調暗（美白）
     const match = amount("bodyMatch"), bodyWhiten = amount("bodyWhiten");
@@ -801,17 +803,64 @@
     return scratch;
   }
 
-  /** 在 (cx, cy) 附近 side 大小的範圍找特徵點（px）；回傳等比座標的 478 個點，找不到是 null */
-  function landmarksAt(img, landmarker, cx, cy, side) {
+  /** 以 (cx, cy) 為中心、轉 a 弧度切一塊正方形（轉正給模型看），回傳畫布 */
+  function cropTurned(img, cx, cy, side, size, a) {
+    scratch.width = scratch.height = size;
+    const ctx = scratch.getContext("2d");
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, size, size);
+    ctx.save();
+    ctx.translate(size / 2, size / 2); ctx.rotate(-a); ctx.scale(size / side, size / side); ctx.translate(-cx, -cy);
+    ctx.drawImage(img, 0, 0);
+    ctx.restore();
+    return scratch;
+  }
+
+  /** 在 (cx, cy) 附近 side 大小的範圍找特徵點（px）；a 是先把這塊轉幾度再找（歪頭、低頭、躺姿）。回傳等比座標的 478 個點，找不到是 null */
+  function landmarksAt(img, landmarker, cx, cy, side, a = 0) {
     const x = cx - side / 2, y = cy - side / 2, size = Math.round(clamp(side, 192, 512));
-    const res = landmarker.detect(cropTo(img, x, y, side, size));
+    const res = landmarker.detect(a ? cropTurned(img, cx, cy, side, size, a) : cropTo(img, x, y, side, size));
+    const cos = Math.cos(a), sin = Math.sin(a);
     let best = null, bestD = Infinity;
     for (const pts of res.faceLandmarks || []) {
-      const lm = pts.map((p) => [(x + p.x * side) / img.naturalWidth, (y + p.y * side) / img.naturalWidth]);
+      const lm = pts.map((p) => {
+        const u = (p.x - 0.5) * side, v = (p.y - 0.5) * side;
+        return [(cx + u * cos - v * sin) / img.naturalWidth, (cy + u * sin + v * cos) / img.naturalWidth];
+      });
       const b = boxOf(lm), d = Math.hypot((b[0] + b[2]) / 2 * img.naturalWidth - cx, (b[1] + b[3]) / 2 * img.naturalWidth - cy);
       if (d < bestD) { best = lm; bestD = d; }
     }
     return best && bestD < side * 0.35 ? best : null;
+  }
+
+  /** 使用者點 (x, y)（等比座標）的地方找臉。先照原方向由小到大找；找不到再把那一塊轉 ±30°、±60°、±90° 找（低頭、歪頭、躺姿）。
+   * 點在瀏海、額頭、下巴也算（臉框往外放寬），因為側臉低頭時臉框常常比使用者以為的小。 */
+  function findAt(img, vision, x, y) {
+    const iw = img.naturalWidth, short = Math.min(iw, img.naturalHeight);
+    const near = (lm) => { const b = boxOf(lm), w = b[2] - b[0], h = b[3] - b[1]; return inBox([b[0] - w * 0.4, b[1] - h * 0.5, b[2] + w * 0.4, b[3] + h * 0.3], x, y); };
+    const sizes = [0.07, 0.1, 0.15, 0.2, 0.4, 0.8];
+    // 很小的臉（側臉低頭、遠景）模型只在特定幾種裁切下認得：差幾個像素就整個抓不到，或只抓到半張臉（框到鼻子為止），
+    // 或在旁邊的牆、頭髮上看出一張假臉。所以不要抓到第一個就收：原方向先把每種大小、
+    // 裁切中心往上挪 0/7/14/21%（低頭的臉，使用者點的「臉中間」常在鼻子下面）都跑完，
+    // 再挑「框的中心離點的位置最近（用框的大小算比例）」的那張；真的臉通常正好在手指下，假臉、半張臉會偏一邊
+    const offset = (lm) => { const b = boxOf(lm), s = Math.max(b[2] - b[0], b[3] - b[1]); return Math.hypot((b[0] + b[2]) / 2 - x, (b[1] + b[3]) / 2 - y) / s; };
+    let best = null, bestD = Infinity;
+    for (const f of sizes) {
+      const side = short * f;
+      for (const up of [0, 0.07, 0.14, 0.21]) {
+        const lm = landmarksAt(img, vision.loose, x * iw, y * iw - side * up, side, 0);
+        if (!lm || !near(lm)) continue;
+        const d = offset(lm);
+        if (d < bestD) { best = lm; bestD = d; }
+      }
+    }
+    if (best) return best;
+    for (const a of [30, -30, 60, -60, 90, -90]) {
+      for (const f of sizes.slice(0, 4)) {
+        const lm = landmarksAt(img, vision.loose, x * iw, y * iw, short * f, a * Math.PI / 180);
+        if (lm && near(lm)) return lm;
+      }
+    }
+    return null;
   }
 
   /** 整張圖找臉。偵測模型的輸入只有 128px，團照裡的臉太小會漏，所以切成大中小三種格子各找一次，再合併。 */
@@ -1209,12 +1258,8 @@
       /** 使用者點的位置 (x, y) 有沒有臉（手動加臉）：478 個點，沒有是 null */
       async faceAt(key, id, vendor, x, y) {
         const { img } = await load(key, id), vision = await loadVision(vendor);
-        const iw = img.naturalWidth, short = Math.min(iw, img.naturalHeight);
-        for (const f of [0.1, 0.2, 0.4, 0.8]) {
-          const lm = landmarksAt(img, vision.loose, x * iw, y * iw, short * f);
-          if (lm && inBox(boxOf(lm), x, y)) return points(lm);
-        }
-        return null;
+        const lm = findAt(img, vision, x, y);
+        return lm ? points(lm) : null;
       },
       /** 幫只知道位置的臉（別人手動加的）補找特徵點 */
       async locate(key, id, vendor, box) {
@@ -1265,7 +1310,7 @@
       alive: true, img: null, asp: 1, renderer: null, view: { s: 1, x: 0, y: 0 }, fitScale: 1,
       faces: [],            // {id, lm, box, params, prims, bprims, shapes, layers, saved, by}；saved 是伺服器上的那一份（沒修過是 null）。bprims 是身體的元件（存檔時叫 body）
       source: null, painted: new Map(),      // 預覽圖的畫布（原圖的像素）；每張臉調色算好的結果
-      sel: null, adding: false, original: false, busy: false, vision: null,
+      sel: null, adding: false, finding: false, miss: false, original: false, busy: false, vision: null,
       pending: 0,           // 還在分析身體皮膚的臉有幾張（算完才能存）
       undo: [], redo: [],   // 上一步、下一步
       tab: 1, showLog: false,      // 面板現在在哪個分頁（0 是一鍵美顏）；是不是在看紀錄
@@ -1419,9 +1464,13 @@
     undoBtn.onclick = () => step(S.undo, S.redo);
     redoBtn.onclick = () => step(S.redo, S.undo);
 
+    /** 照片裡看不到的部位（骨架找過、這條不在可調清單裡）：滑桿停用，程式設值、貼上、預設帶進來的也一律擋掉 */
+    const blocked = (f, k) => SHAPE_SLIDERS.includes(k) && !!f.poseKeys && !f.poseKeys.has(k);
+
     function setParam(k, v, drag = false) {
       const f = selected();
       if (!f || !f.lm || S.preview) return;
+      if (v && blocked(f, k)) { refresh(); return; }   // 歸零永遠可以，設值不行
       remember([f], drag ? k : null);
       if (v) f.params[k] = v; else delete f.params[k];
       f.preset = null;          // 手動調過就不算是那個預設了
@@ -1456,7 +1505,7 @@
       f.params = {};
       for (const [k, , min] of SLIDERS) {
         const v = clamp(Math.round((Number(values[k]) || 0) * scale), min, 100);
-        if (v) f.params[k] = v;
+        if (v && !blocked(f, k)) f.params[k] = v;
       }
       changed(f);
     }
@@ -1517,6 +1566,8 @@
         if (!S.alive) return;
         f.pose = bodyOf(S.img, pose, f) || false;
         f.poseKeys = f.pose ? bodyKeys(f.lm, f.pose, S.asp) : new Set();
+        // 骨架還沒找好之前帶進來的值（貼上、預設、套用到全部）：看不到的部位拿掉，存檔裡原本就有的不動
+        for (const k of SHAPE_SLIDERS) if (f.params[k] && blocked(f, k) && f.params[k] !== f.saved?.params?.[k]) delete f.params[k];
         if (!f.pose) toast(t("找不到這個人的身體，身體的滑桿調不了"));
         else if (f.poseKeys.size < SHAPE_SLIDERS.length) toast(t("照片裡看不到的部位調不了"));
         else setStatus("");
@@ -1675,16 +1726,19 @@
         b.onclick = () => select(face.id, true);
         faceBar.append(b);
       }
-      const add = el("button", "rt-chip rt-add" + (S.adding ? " on" : ""), S.adding ? t("點照片上的臉…") : t("＋ 手動加臉"));
-      add.disabled = !S.vision || locked;
-      add.onclick = () => { S.adding = !S.adding; refresh(); };
+      const add = el("button", "rt-chip rt-add" + (S.adding ? " on" : ""), S.finding ? t("找臉中…") : S.adding ? t("點照片上的臉…") : t("＋ 手動加臉"));
+      add.disabled = !S.vision || locked || S.finding;
+      add.onclick = () => { S.adding = !S.adding; S.miss = false; refresh(); };
       faceBar.append(add);
       // 照片上的框
       overlay.textContent = "";
       for (const face of ordered()) {
         const node = el("div", "rt-face" + (face.id === S.sel ? " on" : "") + (isDirty(face) ? " dirty" : edited(face) ? " done" : ""));
         node.dataset.id = face.id;
-        node.append(el("span", "", faceLabel(face.id) + (face.by && edited(face) && !isDirty(face) ? ` · ${face.by}` : "")));
+        // 預覽某一版時，作者照那一版寫（那一版沒修這張臉就不寫），不是最新一版的
+        const by = S.preview ? (S.preview.state[face.id] || Object.values(S.preview.state).find((s) => s.box && iou(s.box, face.box) > 0.4) || {}).by
+          : face.by && edited(face) && !isDirty(face) ? face.by : "";
+        node.append(el("span", "", faceLabel(face.id) + (by ? ` · ${by}` : "")));
         overlay.append(node);
       }
       overlay.hidden = S.original;
@@ -1696,6 +1750,8 @@
       pane.hidden = S.showLog || !f;
       hint.textContent = S.showLog ? ""
         : locked ? t("正在看舊的版本，不能調整")
+        // 手動加臉找不到：一直留在面板上，直到下一次點或離開加臉（狀態列的提示 4 秒就消失，使用者常常錯過）
+        : S.adding && S.miss && !f ? t("這裡找不到臉。點在臉的正中間再試；臉被頭髮、手或道具遮住太多時抓不到")
         : !S.faces.length ? (S.vision ? t("找不到臉。按「＋ 手動加臉」，再點照片上的臉") : "")
         : !f ? t("點照片上的臉，或上面的按鈕，選一張來調")
         : !f.lm ? t("這張臉抓不到特徵點，只能全部歸零")
@@ -1964,11 +2020,24 @@
       setStatus(""); refresh();
     }
 
-    async function restore(id) {
+    /** 頁內的確認框（不用原生 confirm：iOS WebView、無頭瀏覽器會把整頁卡住，也和其他對話框長得不一樣） */
+    function ask(msg, okLabel, then) {
+      dialog.textContent = "";
+      const box = el("div", "rt-dialog-box"), actions = el("div", "rt-dialog-actions");
+      const cancel = el("button", "rt-btn", t("取消")), ok = el("button", "rt-btn rt-primary", okLabel);
+      cancel.onclick = () => { dialog.hidden = true; };
+      ok.onclick = () => { dialog.hidden = true; then(); };
+      actions.append(cancel, ok);
+      box.append(el("p", "", msg), actions);
+      dialog.append(box); dialog.hidden = false;
+      ok.focus();
+    }
+
+    async function restore(id, sure = false) {
       if (S.busy) return;
-      const name = author(() => restore(id));
+      const name = author(() => restore(id, sure));
       if (!name) return;
-      if (dirtyFaces().length && !confirm(t("還沒儲存的修改會不見，確定要還原？"))) return;
+      if (!sure && dirtyFaces().length) { ask(t("還沒儲存的修改會不見，確定要還原？"), t("還原到這版"), () => restore(id, true)); return; }
       S.busy = true; setStatus(t("還原中…")); refresh();
       try {
         const { status: code, data } = await post(`${api}/restore`, { commit: id, author: name });
@@ -2002,20 +2071,27 @@
       if (hit) select(hit.id, hit.id !== S.sel);
       else if (S.sel) { S.sel = null; refresh(); }
     }
-    function addAt(x, y) {
-      const iw = S.img.naturalWidth, short = Math.min(iw, S.img.naturalHeight);
+    // 找臉是同步的重運算（Safari 上要幾秒），先把「找臉中…」畫出來再算，算的時候別的點擊不收
+    const painted = () => new Promise((ok) => requestAnimationFrame(() => setTimeout(ok, 30)));
+    async function addAt(x, y) {
+      if (S.finding) return;
       const existing = S.faces.find((f) => inBox(f.box, x, y));
       if (existing) { select(existing.id, true); return; }
-      for (const f of [0.1, 0.2, 0.4, 0.8]) {
-        const lm = landmarksAt(S.img, S.vision.loose, x * iw, y * iw, short * f);
-        if (lm && inBox(boxOf(lm), x, y)) {
-          const face = { id: newId(), lm, box: boxOf(lm), ...blank(), saved: null, by: "" };
-          S.faces.push(face);
-          select(face.id, true);
-          return;
-        }
+      S.finding = true; S.miss = false; setStatus(t("找臉中…")); refresh();
+      let lm = null;
+      try { await painted(); lm = findAt(S.img, S.vision, x, y); }
+      catch (err) { console.error("findAt", err); }
+      S.finding = false; setStatus("");
+      if (lm) {
+        const box = boxOf(lm), dup = S.faces.find((f) => iou(f.box, box) > 0.4);
+        if (dup) { select(dup.id, true); return; }
+        const face = { id: newId(), lm, box, ...blank(), saved: null, by: "" };
+        S.faces.push(face);
+        select(face.id, true);
+        return;
       }
-      toast(t("這裡找不到臉。放大一點，點在鼻子附近再試"));
+      S.miss = true; refresh();
+      toast(t("這裡找不到臉。點在臉的正中間再試；臉被頭髮、手或道具遮住太多時抓不到"));
     }
 
     const pointers = new Map();
@@ -2072,8 +2148,8 @@
 
     onMaskReady = () => { if (S.alive) { S.painted.clear(); remesh(); } };      // 別人存的身體遮罩解碼好了：重畫
 
-    function close() {
-      if (dirtyFaces().length && !confirm(t("還沒儲存的修改會不見，確定離開？"))) return;
+    function close(sure = false) {
+      if (sure !== true && dirtyFaces().length) { ask(t("還沒儲存的修改會不見，確定離開？"), t("離開"), () => close(true)); return; }
       S.alive = false; current = null; onMaskReady = null;
       clearInterval(pollTimer);
       observer.disconnect();
@@ -2082,7 +2158,7 @@
       root.remove();
       document.body.classList.remove("rt-open");
     }
-    back.onclick = close;
+    back.onclick = () => close();
     const onKey = (e) => {
       e.stopPropagation();          // 編輯器開著時，底下燈箱的方向鍵、Esc 不要動
       const typing = e.target instanceof Element && !!e.target.closest("input:not([type=range])");      // 正在打名字或說明

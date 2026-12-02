@@ -179,7 +179,7 @@
       onChange: (commit) => {
         if ((photo.retouch || null) === commit) return;
         photo.retouch = commit;
-        render();
+        render(); renderMenu();
         const i = visible.indexOf(photo);
         if (!lb.hidden && i >= 0) openLightbox(i);
       },
@@ -202,7 +202,9 @@
   function closeMenu() { dlMenu.hidden = true; dlAll.setAttribute("aria-expanded", "false"); }
   function renderMenu() {
     const raws = album.photos.filter(p => p.raw_name);
-    const jpgBytes = album.photos.reduce((s, p) => s + (p.bytes || 0), 0), rawBytes = raws.reduce((s, p) => s + (p.raw_bytes || 0), 0);
+    // ZIP 裡修過的照片原圖和 _retouch.jpg 都有（伺服器 share_zip），張數和大小要算進去；修容版的大小用原圖估
+    const fixed = album.photos.filter(p => p.retouch);
+    const jpgBytes = [...album.photos, ...fixed].reduce((s, p) => s + (p.bytes || 0), 0), rawBytes = raws.reduce((s, p) => s + (p.raw_bytes || 0), 0);
     const item = (label, fmt, n, bytes) => {
       const a = document.createElement("a");
       a.href = `/api/share/${key}/zip${fmt === "jpg" ? "" : `?fmt=${fmt}`}`;
@@ -219,10 +221,10 @@
       b.onclick = () => { closeMenu(); startJob(); };
       dlMenu.append(b);
     }
-    dlMenu.append(item(t("全部 JPG"), "jpg", album.photos.length, jpgBytes));
+    dlMenu.append(item(t("全部 JPG"), "jpg", album.photos.length + fixed.length, jpgBytes));
     if (raws.length) {
       dlMenu.append(item(t("全部 RAW"), "raw", raws.length, rawBytes));
-      dlMenu.append(item(t("全部"), "all", album.photos.length + raws.length, jpgBytes + rawBytes));
+      dlMenu.append(item(t("全部"), "all", album.photos.length + fixed.length + raws.length, jpgBytes + rawBytes));
     }
     if (isIOS) { const p = document.createElement("p"); p.textContent = t("ZIP 會存到「檔案」App"); dlMenu.append(p); }
   }
