@@ -1419,9 +1419,13 @@
     undoBtn.onclick = () => step(S.undo, S.redo);
     redoBtn.onclick = () => step(S.redo, S.undo);
 
+    /** 照片裡看不到的部位（骨架找過、這條不在可調清單裡）：滑桿停用，程式設值、貼上、預設帶進來的也一律擋掉 */
+    const blocked = (f, k) => SHAPE_SLIDERS.includes(k) && !!f.poseKeys && !f.poseKeys.has(k);
+
     function setParam(k, v, drag = false) {
       const f = selected();
       if (!f || !f.lm || S.preview) return;
+      if (v && blocked(f, k)) { refresh(); return; }   // 歸零永遠可以，設值不行
       remember([f], drag ? k : null);
       if (v) f.params[k] = v; else delete f.params[k];
       f.preset = null;          // 手動調過就不算是那個預設了
@@ -1456,7 +1460,7 @@
       f.params = {};
       for (const [k, , min] of SLIDERS) {
         const v = clamp(Math.round((Number(values[k]) || 0) * scale), min, 100);
-        if (v) f.params[k] = v;
+        if (v && !blocked(f, k)) f.params[k] = v;
       }
       changed(f);
     }
@@ -1517,6 +1521,8 @@
         if (!S.alive) return;
         f.pose = bodyOf(S.img, pose, f) || false;
         f.poseKeys = f.pose ? bodyKeys(f.lm, f.pose, S.asp) : new Set();
+        // 骨架還沒找好之前帶進來的值（貼上、預設、套用到全部）：看不到的部位拿掉，存檔裡原本就有的不動
+        for (const k of SHAPE_SLIDERS) if (f.params[k] && blocked(f, k) && f.params[k] !== f.saved?.params?.[k]) delete f.params[k];
         if (!f.pose) toast(t("找不到這個人的身體，身體的滑桿調不了"));
         else if (f.poseKeys.size < SHAPE_SLIDERS.length) toast(t("照片裡看不到的部位調不了"));
         else setStatus("");
