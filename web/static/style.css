@@ -41,7 +41,7 @@ a { color: inherit; text-decoration: none; }
 .lb-bar { position: absolute; bottom: 0; left: 0; right: 0; height: 56px; display: flex; align-items: center; gap: 16px; padding: 0 20px;
   background: rgba(20,20,22,0.92); border-top: 1px solid var(--line); font-size: 13px; color: var(--ink-soft); }
 .lb-bar #lb-name { color: var(--ink); font-weight: 600; }
-.lb-links { margin-left: auto; display: flex; gap: 14px; }
+.lb-links { margin-left: auto; display: flex; align-items: center; gap: 14px; line-height: 20px; }
 .lb-links a { color: #8B97FF; }
 @media (max-width: 640px) {
   .top { padding: 10px 12px; flex-wrap: wrap; }
@@ -58,7 +58,7 @@ a { color: inherit; text-decoration: none; }
 
 /* 修容（捏臉）。桌面：照片在左、面板在右；手機（760px 以下）：照片在上、面板在下 */
 .tile.retouched::after { content: "✎"; position: absolute; right: 6px; bottom: 6px; width: 22px; height: 22px; border-radius: 50%; background: rgba(20,20,22,0.75); color: #fff; font-size: 13px; line-height: 22px; text-align: center; }
-.lb-links button { padding: 6px 12px; border: 0; border-radius: 8px; background: var(--brand); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+.lb-links button { margin: 0; padding: 6px 12px; border: 0; border-radius: 8px; background: var(--brand); color: #fff; font: inherit; font-weight: 600; line-height: inherit; -webkit-appearance: none; appearance: none; cursor: pointer; }  /* Safari 的 button 預設 margin／行高和 a 不同，會差幾 pt */
 body.rt-open { overflow: hidden; }
 .rt { position: fixed; inset: 0; z-index: 40; display: flex; flex-direction: column; background: #0C0C0E; color: var(--ink); font-size: 14px; }
 .rt [hidden] { display: none !important; }
@@ -133,7 +133,7 @@ body.rt-open { overflow: hidden; }
 .rt-slider input:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 6px; }
 .rt-presets { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 0 6px; }
 .rt-foot { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: auto; padding: 12px 14px; border-top: 1px solid var(--line); flex: none; }
-.rt-foot input, .rt-dialog-box input { width: 100%; min-width: 0; padding: 8px 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); color: var(--ink); font: inherit; font-size: 14px; }
+.rt-foot input, .rt-dialog-box input { width: 100%; min-width: 0; padding: 8px 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); color: var(--ink); font: inherit; font-size: 16px; }  /* 小於 16px 的輸入框 iOS Safari 一點就整頁放大 */
 .rt-foot input:first-child { grid-column: 1 / -1; }
 .rt-foot input.need { border-color: #FF5C5C; }
 
