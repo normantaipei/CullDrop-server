@@ -24,6 +24,10 @@ for i, color in enumerate([(200, 80, 80), (80, 200, 80), (80, 80, 200)], 1):
 (tmp / "DSC00001.ARW").write_bytes(b"II*\x00" + b"\x08\x00\x00\x00" + b"\x00" * 5000)
 (tmp / "capt0009.ARW").write_bytes(b"II*\x00" + b"\x08\x00\x00\x00" + b"\x01" * 5000)   # 先到的 RAW，等 JPG 來配
 PYEOF
+# 修容的 MediaPipe 檔先放假的（全部都放，伺服器才不會去外網下載）。.nolog = 拿掉 Google 使用紀錄的版本，瀏覽器只該拿到它
+V=$TMP/data/vendor/mediapipe-1.2.3; mkdir -p $V
+for f in vision_wasm_internal.js vision_wasm_internal.wasm face_landmarker.task blaze_face_short_range.tflite pose_landmarker_full.task selfie_multiclass_256x256.tflite; do echo "fake $f" > $V/$f; done
+echo 'ORIGINAL url:"https://odml.pa.googleapis.com/v1/log"' > $V/vision_bundle.mjs; echo 'PATCHED' > $V/vision_bundle.mjs.nolog
 
 (cd "$ROOT/server" && CULLDROP_DATA=$TMP/data CULLDROP_NAS_DIR=$TMP/nas CULLDROP_NAS_POLL=0.2 CULLDROP_TRUSTED_PROXIES=127.0.0.1 CULLDROP_DEVICE_TOKENS="iphone:devtok,ipad:tok2" CULLDROP_PUBLIC_URL=https://photos.test CULLDROP_RETOUCH=1 CULLDROP_WEB=$ROOT/web \
   $PY -m uvicorn app.main:app --host 127.0.0.1 --port $PORT > $TMP/server.log 2>&1 &)
@@ -570,6 +574,11 @@ chk "$(rtc "{\"author\":\"x\",\"parent\":\"000000000000\",\"faces\":{\"faceaaaa\
 chk "$(curl -s -H 'Accept-Language: en' -H 'Content-Type: application/json' -d "{\"author\":\"\",\"faces\":{\"faceaaaa\":$FA}}" $RU | j 'd["detail"]')" "The name must be 1 to 24 characters" "a name is required, errors are localized"
 chk "$(rtc "{\"author\":\"x\",\"faces\":{\"faceaaaa\":$FA}}" $B/api/share/nokey/retouch/$RP)" 404 "unknown share key → 404"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/vendor/mediapipe-0.0.0/vision_bundle.mjs)" 404 "only the pinned vendor files are served"
+# MediaPipe 會把使用紀錄送去 Google：瀏覽器拿到的是拿掉這段的版本，換了網址（舊網址的原版被當 immutable 快取著）
+chk "$(curl -s $B/api/share/$RK | j 'd["retouch"]["vendor"]')" "/vendor/mediapipe-1.2.3-nolog1" "vendor url moved so cached bundles with telemetry are not reused"
+chk "$(curl -s $B/vendor/mediapipe-1.2.3-nolog1/vision_bundle.mjs)" "PATCHED" "the bundle served has the Google usage logging removed"
+chk "$(curl -s $B/vendor/mediapipe-1.2.3/vision_bundle.mjs)" "PATCHED" "…also on the old url (apps remember it)"
+chk "$(curl -s $B/vendor/mediapipe-1.2.3-nolog1/face_landmarker.task)" "fake face_landmarker.task" "models are served as downloaded"
 # 皮膚、膚色的圖層也跟著紀錄走，輸出時先調色再變形
 FL='{"box":[0.2,0.2,0.4,0.4],"params":{"smooth":60,"whiten":30},"shapes":{"oval":[0.22,0.22,0.38,0.22,0.38,0.38,0.22,0.38]},"layers":[["band",["oval"],[],0.004,0.001,0.01,0.6,0.02,0.1],["color",["oval"],[],0.004,0.8,[1,1,1],[0,0,0],0.95,0,0]]}'
 R=$(rt "{\"parent\":null,\"author\":\"小美\",\"faces\":{\"faceaaaa\":$FL}}"); C6=$(echo $R | j 'd["head"]')

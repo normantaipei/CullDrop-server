@@ -1242,7 +1242,7 @@ def manage_album(slug: str, request: Request, authorization: Optional[str] = Hea
                     p["look_w"], p["look_h"] = looks[p["id"]][2], looks[p["id"]][3]
         # retouch：這台有沒有開修容（和 /api/share 同一個格式；app 用它決定要不要出現「修容」）
         return {**album_json(con, a), "photos": photos, "cameras": camera_names(con),
-                "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_VERSION}"} if RETOUCH else None}
+                "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_PATH}"} if RETOUCH else None}
 
 
 @app.patch("/api/manage/albums/{slug}")
@@ -1663,7 +1663,7 @@ def share_album(key: str):
     used = {p["camera"] for p in photos}
     return {"title": title, "shoot_date": a["shoot_date"], "photos": photos, "people": [],
             "cameras": {k: v["name"] for k, v in cams.items() if k in used}, "live": False, "pending": 0, "updated_at": a["updated_at"],
-            "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_VERSION}"} if RETOUCH else None}
+            "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_PATH}"} if RETOUCH else None}
 
 
 @app.api_route("/media/{key}/{kind}/{photo_id}", methods=["GET", "HEAD"])
@@ -1797,6 +1797,19 @@ RETOUCH_VENDOR = {
     "selfie_multiclass_256x256.tflite": (f"{_MODELS}/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite", "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0", "application/octet-stream"),
 }
 
+# MediaPipe 的 JS 會把使用紀錄（哪個 task、跑了幾次、花多久；不含照片）每 60 秒 POST 到 Google（odml.pa.googleapis.com/v1/log），
+# 沒有選項可以關。我們給瀏覽器的是改過的版本：送紀錄的 flush() 直接清空不送，網址也拿掉。
+# 改法是固定的字串替換，前後都核對 SHA-256；MediaPipe 換版本時要重新確認這兩段字串還在、重算 sha。
+# 網址多一段 -nolog1：瀏覽器把舊網址的原版當 immutable 快取著，換網址才會重新來拿。舊網址（app 可能記著）也給改過的版本。
+RETOUCH_VENDOR_PATH = f"{RETOUCH_VENDOR_VERSION}-nolog1"
+RETOUCH_VENDOR_PATCH = {
+    "vision_bundle.mjs": (
+        [("flush(t,e){if(this.error)", "flush(t,e){this.i=[];t?.();return;if(this.error)"),
+         ('url:"https://odml.pa.googleapis.com/v1/log"', 'url:""')],
+        "8e6882ef75bc82d26ab2773b6bc5dceae5300f657c0515b2781024a8f6f7ce00",
+    ),
+}
+
 
 def retouch_vendor(name: str) -> Path:
     url, sha, _ = RETOUCH_VENDOR[name]
@@ -1828,6 +1841,29 @@ def retouch_vendor(name: str) -> Path:
     return dst
 
 
+def retouch_vendor_served(name: str) -> Path:
+    """給瀏覽器的檔案：大部分就是原檔；RETOUCH_VENDOR_PATCH 裡的用原檔改出一份 <名字>.nolog（拿掉送去 Google 的使用紀錄）。"""
+    src = retouch_vendor(name)
+    if name not in RETOUCH_VENDOR_PATCH:
+        return src
+    edits, sha = RETOUCH_VENDOR_PATCH[name]
+    dst = src.with_name(f"{name}.nolog")
+    if dst.exists():
+        return dst
+    text = src.read_text(encoding="utf-8")
+    for old, new in edits:
+        if text.count(old) != 1:
+            raise ValueError(f"{name} 找不到要改的地方（MediaPipe 換版本了？）")
+        text = text.replace(old, new)
+    data = text.encode("utf-8")
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise ValueError(f"{name} 改完的 SHA-256 不符")
+    tmp = dst.with_name(f"{dst.name}.{secrets.token_hex(4)}.part")
+    tmp.write_bytes(data)
+    os.replace(tmp, dst)
+    return dst
+
+
 _retouch_vendor_warmed = threading.Event()
 
 
@@ -1842,13 +1878,14 @@ def retouch_vendor_warm():
 
 @app.api_route("/vendor/{version}/{name}", methods=["GET", "HEAD"])
 def vendor_file(version: str, name: str):
-    if not RETOUCH or version != RETOUCH_VENDOR_VERSION or name not in RETOUCH_VENDOR:
+    # 舊網址（RETOUCH_VENDOR_VERSION）也收：舊版返圖頁、app 記著的 vendor 還是這個
+    if not RETOUCH or version not in (RETOUCH_VENDOR_PATH, RETOUCH_VENDOR_VERSION) or name not in RETOUCH_VENDOR:
         raise HTTPException(404)
     if not _retouch_vendor_warmed.is_set():
         _retouch_vendor_warmed.set()
         threading.Thread(target=retouch_vendor_warm, daemon=True, name="retouch-vendor").start()
     try:
-        path = retouch_vendor(name)
+        path = retouch_vendor_served(name)
     except Exception:
         raise HTTPException(503, "臉部模型下載失敗，伺服器要能連外網")
     return FileResponse(path, media_type=RETOUCH_VENDOR[name][2], headers=IMMUTABLE)
