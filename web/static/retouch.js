@@ -803,17 +803,48 @@
     return scratch;
   }
 
-  /** 在 (cx, cy) 附近 side 大小的範圍找特徵點（px）；回傳等比座標的 478 個點，找不到是 null */
-  function landmarksAt(img, landmarker, cx, cy, side) {
+  /** 以 (cx, cy) 為中心、轉 a 弧度切一塊正方形（轉正給模型看），回傳畫布 */
+  function cropTurned(img, cx, cy, side, size, a) {
+    scratch.width = scratch.height = size;
+    const ctx = scratch.getContext("2d");
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, size, size);
+    ctx.save();
+    ctx.translate(size / 2, size / 2); ctx.rotate(-a); ctx.scale(size / side, size / side); ctx.translate(-cx, -cy);
+    ctx.drawImage(img, 0, 0);
+    ctx.restore();
+    return scratch;
+  }
+
+  /** 在 (cx, cy) 附近 side 大小的範圍找特徵點（px）；a 是先把這塊轉幾度再找（歪頭、低頭、躺姿）。回傳等比座標的 478 個點，找不到是 null */
+  function landmarksAt(img, landmarker, cx, cy, side, a = 0) {
     const x = cx - side / 2, y = cy - side / 2, size = Math.round(clamp(side, 192, 512));
-    const res = landmarker.detect(cropTo(img, x, y, side, size));
+    const res = landmarker.detect(a ? cropTurned(img, cx, cy, side, size, a) : cropTo(img, x, y, side, size));
+    const cos = Math.cos(a), sin = Math.sin(a);
     let best = null, bestD = Infinity;
     for (const pts of res.faceLandmarks || []) {
-      const lm = pts.map((p) => [(x + p.x * side) / img.naturalWidth, (y + p.y * side) / img.naturalWidth]);
+      const lm = pts.map((p) => {
+        const u = (p.x - 0.5) * side, v = (p.y - 0.5) * side;
+        return [(cx + u * cos - v * sin) / img.naturalWidth, (cy + u * sin + v * cos) / img.naturalWidth];
+      });
       const b = boxOf(lm), d = Math.hypot((b[0] + b[2]) / 2 * img.naturalWidth - cx, (b[1] + b[3]) / 2 * img.naturalWidth - cy);
       if (d < bestD) { best = lm; bestD = d; }
     }
     return best && bestD < side * 0.35 ? best : null;
+  }
+
+  /** 使用者點 (x, y)（等比座標）的地方找臉。先照原方向由小到大找；找不到再把那一塊轉 ±30°、±60°、±90° 找（低頭、歪頭、躺姿）。
+   * 點在瀏海、額頭、下巴也算（臉框往外放寬），因為側臉低頭時臉框常常比使用者以為的小。 */
+  function findAt(img, vision, x, y) {
+    const iw = img.naturalWidth, short = Math.min(iw, img.naturalHeight);
+    const near = (lm) => { const b = boxOf(lm), w = b[2] - b[0], h = b[3] - b[1]; return inBox([b[0] - w * 0.4, b[1] - h * 0.5, b[2] + w * 0.4, b[3] + h * 0.3], x, y); };
+    const sizes = [0.07, 0.1, 0.15, 0.2, 0.4, 0.8];
+    for (const a of [0, 30, -30, 60, -60, 90, -90]) {
+      for (const f of a ? sizes.slice(0, 4) : sizes) {
+        const lm = landmarksAt(img, vision.loose, x * iw, y * iw, short * f, a * Math.PI / 180);
+        if (lm && near(lm)) return lm;
+      }
+    }
+    return null;
   }
 
   /** 整張圖找臉。偵測模型的輸入只有 128px，團照裡的臉太小會漏，所以切成大中小三種格子各找一次，再合併。 */
@@ -1211,12 +1242,8 @@
       /** 使用者點的位置 (x, y) 有沒有臉（手動加臉）：478 個點，沒有是 null */
       async faceAt(key, id, vendor, x, y) {
         const { img } = await load(key, id), vision = await loadVision(vendor);
-        const iw = img.naturalWidth, short = Math.min(iw, img.naturalHeight);
-        for (const f of [0.1, 0.2, 0.4, 0.8]) {
-          const lm = landmarksAt(img, vision.loose, x * iw, y * iw, short * f);
-          if (lm && inBox(boxOf(lm), x, y)) return points(lm);
-        }
-        return null;
+        const lm = findAt(img, vision, x, y);
+        return lm ? points(lm) : null;
       },
       /** 幫只知道位置的臉（別人手動加的）補找特徵點 */
       async locate(key, id, vendor, box) {
@@ -2027,19 +2054,18 @@
       else if (S.sel) { S.sel = null; refresh(); }
     }
     function addAt(x, y) {
-      const iw = S.img.naturalWidth, short = Math.min(iw, S.img.naturalHeight);
       const existing = S.faces.find((f) => inBox(f.box, x, y));
       if (existing) { select(existing.id, true); return; }
-      for (const f of [0.1, 0.2, 0.4, 0.8]) {
-        const lm = landmarksAt(S.img, S.vision.loose, x * iw, y * iw, short * f);
-        if (lm && inBox(boxOf(lm), x, y)) {
-          const face = { id: newId(), lm, box: boxOf(lm), ...blank(), saved: null, by: "" };
-          S.faces.push(face);
-          select(face.id, true);
-          return;
-        }
+      const lm = findAt(S.img, S.vision, x, y);
+      if (lm) {
+        const box = boxOf(lm), dup = S.faces.find((f) => iou(f.box, box) > 0.4);
+        if (dup) { select(dup.id, true); return; }
+        const face = { id: newId(), lm, box, ...blank(), saved: null, by: "" };
+        S.faces.push(face);
+        select(face.id, true);
+        return;
       }
-      toast(t("這裡找不到臉。放大一點，點在鼻子附近再試"));
+      toast(t("這裡找不到臉。點在臉的正中間再試；臉被頭髮、手或道具遮住太多時抓不到"));
     }
 
     const pointers = new Map();
