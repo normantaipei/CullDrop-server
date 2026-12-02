@@ -623,6 +623,16 @@ rtl "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
 chk "$(curl -s $RU | j 'd["landmarks"]')" "{}" "a face that is no longer retouched has none"
 chk "$(rtl "{\"commit\":\"$C8\",\"author\":\"阿明\"}" $RU/restore | j 'len(d["landmarks"].get("faceaaaa", []))')" 956 "restoring the face brings its landmarks back"
 rtl "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
+echo "— 修容限流：自動補特徵點和使用者存檔各算各的額度"
+rq() { curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.8.8.8' -H 'Content-Type: application/json' -d "$1" $2; }
+LMOK="{\"landmarks\":{\"faceaaaa\":$LM}}"
+N429=0; for i in $(seq 40); do [ "$(rq "$LMOK" $RU/landmarks)" = 429 ] && N429=$((N429+1)); done
+chk "$N429" 0 "40 landmark backfills in a minute are not throttled"
+chk "$(rq '{"author":"x","faces":{}}' $RU)" 400 "…and do not use up the save quota (the save is checked, not 429)"
+for i in $(seq 29); do rq '{"author":"x","faces":{}}' $RU >/dev/null; done
+chk "$(rq '{"author":"x","faces":{}}' $RU)" 429 "the 31st save in a minute is throttled"
+chk "$(curl -s -i -H 'X-Forwarded-For: 10.8.8.8' -H 'Content-Type: application/json' -d '{"author":"x","faces":{}}' $RU | grep -i '^retry-after' | tr -d '\r' | tr A-Z a-z)" "retry-after: 60" "…with Retry-After"
+chk "$(rq "$LMOK" $RU/landmarks)" 200 "landmarks still go through while saves are throttled"
 echo "— 調色紀錄（app 用）：要裝置 token、存一筆、一樣的不重複、還原、刪照片一起清"
 DU=$B/api/share/$RK/develop/$RP
 dv() { curl -s -H "$T" -H 'Content-Type: application/json' -d "$1" "${2:-$DU}"; }

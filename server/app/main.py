@@ -1775,7 +1775,10 @@ def _quote(s: str) -> str:
 RETOUCH_KINDS = {"o": ("jpg", 0, "JPEG"), "p": ("jpg", PREVIEW_EDGE, "JPEG"), "t": ("webp", THUMB_EDGE, "WEBP"), "s": ("webp", SMALL_EDGE, "WEBP")}
 RETOUCH_MAX_BODY = 512 * 1024
 RETOUCH_KEEP = 500             # 每張照片留最近幾筆紀錄
-RETOUCH_RATE = (30, 60.0)      # 每個 IP 多久內最多存幾次
+RETOUCH_RATE = (30, 60.0)      # 每個 IP 多久內最多存幾次（存檔、還原）
+# 補特徵點是返圖頁打開照片時自動送的，使用者沒按任何東西：另外計，不能吃掉使用者存檔的額度。
+# 每次最多 3 張臉、不產生紀錄，所以給寬一點。
+RETOUCH_LANDMARKS_RATE = (120, 60.0)
 COMMIT_RE = re.compile(r"^[0-9a-f]{12}$")
 _retouch_hits: dict = {}
 _retouch_render = threading.Semaphore(1)   # 原尺寸輸出吃記憶體，一次一張
@@ -2051,16 +2054,18 @@ def retouch_author(value) -> str:
     return name
 
 
-def retouch_throttle(request: Request):
+def retouch_throttle(request: Request, bucket: str = "save"):
+    """bucket：save（存檔、還原）／landmarks（自動補特徵點），各算各的。"""
+    limit, window = RETOUCH_LANDMARKS_RATE if bucket == "landmarks" else RETOUCH_RATE
     ip, now = client_ip(request), time.time()
     if len(_retouch_hits) > 10000:
         _retouch_hits.clear()
-    rec = _retouch_hits.setdefault(ip, [0, now])
-    if now - rec[1] > RETOUCH_RATE[1]:
+    rec = _retouch_hits.setdefault((bucket, ip), [0, now])
+    if now - rec[1] > window:
         rec[0], rec[1] = 0, now
     rec[0] += 1
-    if rec[0] > RETOUCH_RATE[0]:
-        raise HTTPException(429, "存得太頻繁，等一下再試", headers={"Retry-After": str(int(RETOUCH_RATE[1]))})
+    if rec[0] > limit:
+        raise HTTPException(429, "存得太頻繁，等一下再試", headers={"Retry-After": str(int(window))})
 
 
 async def retouch_body(request: Request) -> dict:
@@ -2173,10 +2178,10 @@ def retouch_published(album_id: int, photo_id: str, head: str, state: dict):
         threading.Thread(target=retouch_warm, args=(album_id, photo_id, head, state), daemon=True, name="retouch").start()
 
 
-async def _retouch_write(handler, key: str, photo_id: str, request: Request):
+async def _retouch_write(handler, key: str, photo_id: str, request: Request, bucket: str = "save"):
     if not RETOUCH:
         raise HTTPException(404, "修容沒有開啟")
-    retouch_throttle(request)
+    retouch_throttle(request, bucket)
     body = await retouch_body(request)
     status, out = await run_in_threadpool(handler, key, photo_id, body)
     if status == 409:
@@ -2208,7 +2213,7 @@ def _retouch_landmarks(key: str, photo_id: str, body: dict):
 async def retouch_landmarks(key: str, photo_id: str, request: Request):
     """補特徵點，不多一筆紀錄。body：{"landmarks": {臉 id: [x0, y0, …（478 點）]}}。
     只收現在有修、而且還沒有特徵點的臉（有這個功能之前存的）：誰打開照片、認得那張臉，就順手補上，之後別台裝置不用再找。"""
-    return await _retouch_write(_retouch_landmarks, key, photo_id, request)
+    return await _retouch_write(_retouch_landmarks, key, photo_id, request, "landmarks")
 
 
 @app.post("/api/share/{key}/retouch/{photo_id}/restore")
