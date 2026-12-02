@@ -570,7 +570,18 @@ chk "$(curl -s -H 'Content-Type: application/json' -d '{"parent":null,"author":"
 rt '{"commit":null,"author":"x"}' $RU/restore >/dev/null
 chk "$(rtc '{"author":"x","faces":{"faceaaaa":{"box":[0.2,0.2,0.4,0.4],"prims":[["m",0.3,0.3,0.05,0.04,0]]}}}')" 400 "can't push further than half the radius"
 chk "$(rtc "{\"author\":\"x\",\"faces\":{\"BAD ID\":$FA}}")" 400 "bad face id → 400"
-chk "$(rtc "{\"author\":\"x\",\"parent\":\"000000000000\",\"faces\":{\"faceaaaa\":$FA}}")" 404 "unknown parent → 404"
+# 開始改時的那一筆已經被清掉（每張只留 500 筆）：不回 404，當作從空白開始合併——別人的臉有不同版本就 409 讓他決定
+rp() { curl -s -H 'X-Forwarded-For: 10.9.9.9' -H 'Content-Type: application/json' -d "$1" ${2:-$RU}; }
+rpc() { curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.9.9.9' -H 'Content-Type: application/json' -d "$1" ${2:-$RU}; }
+P1=$(rp "{\"parent\":null,\"author\":\"阿明\",\"faces\":{\"faceaaaa\":$FA}}" | j 'd["head"]')
+P2=$(rp "{\"parent\":\"$P1\",\"author\":\"小美\",\"faces\":{\"faceaaaa\":$FA2}}" | j 'd["head"]')
+$PY -c "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DELETE FROM retouch_commits WHERE id=?', (sys.argv[2],)); c.commit()" "$TMP/data/culldrop.db" "$P1"
+chk "$(rp "{\"author\":\"阿明\",\"parent\":\"$P1\",\"faces\":{\"faceaaaa\":$FA}}" | j '(d["code"], d["conflicts"], d["head"] == "'$P2'")')" "('retouch_conflict', ['faceaaaa'], True)" "pruned parent, same face changed since → 409 with the latest state, not 404"
+chk "$(rp "{\"author\":\"阿明\",\"parent\":\"$P1\",\"faces\":{\"facebbbb\":$FB}}" | j 'sorted(d["state"])')" "['faceaaaa', 'facebbbb']" "pruned parent, another face → merges on top"
+chk "$(rp "{\"author\":\"阿明\",\"parent\":\"$P1\",\"force\":true,\"faces\":{\"faceaaaa\":$FA}}" | j 'd["state"]["faceaaaa"]["params"]')" "{'slim': 40.0}" "pruned parent + force → mine wins"
+chk "$(rpc "{\"author\":\"x\",\"parent\":\"000000000000\",\"faces\":{\"facecccc\":$FA2}}")" 409 "an unknown parent is treated the same way (a new id over the same face → 409, not 404)"
+chk "$(rpc "{\"commit\":\"$P1\",\"author\":\"阿明\"}" $RU/restore)" 404 "restoring to a pruned commit is still 404"
+rp '{"commit":null,"author":"x"}' $RU/restore >/dev/null
 chk "$(curl -s -H 'Accept-Language: en' -H 'Content-Type: application/json' -d "{\"author\":\"\",\"faces\":{\"faceaaaa\":$FA}}" $RU | j 'd["detail"]')" "The name must be 1 to 24 characters" "a name is required, errors are localized"
 chk "$(rtc "{\"author\":\"x\",\"faces\":{\"faceaaaa\":$FA}}" $B/api/share/nokey/retouch/$RP)" 404 "unknown share key → 404"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/vendor/mediapipe-0.0.0/vision_bundle.mjs)" 404 "only the pinned vendor files are served"

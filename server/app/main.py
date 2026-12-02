@@ -2137,7 +2137,15 @@ def _retouch_save(key: str, photo_id: str, body: dict):
         except retouch.Invalid:
             raise HTTPException(400, "修容資料格式錯誤")
         head, head_state = retouch_head(con, a["id"], photo_id)
-        base = head_state if parent == head else retouch_state(con, a["id"], photo_id, parent) if parent else {}
+        if parent == head:
+            base = head_state
+        elif parent:
+            row = con.execute("SELECT state FROM retouch_commits WHERE id=? AND album_id=? AND photo_id=?", (parent, a["id"], photo_id)).fetchone()
+            # 開始改時的那一筆已經被清掉（每張只留 RETOUCH_KEEP 筆）：不知道他當時看到什麼，當作從空白開始合併。
+            # 他動的臉現在有別人的版本而且不一樣就算撞到（409，讓他選），沒人動過的臉照常存；不回 404 讓他的修改整個存不進去。
+            base = json.loads(row["state"]) if row else {}
+        else:
+            base = {}
         state, changed, conflicts = retouch.merge(base, head_state, changes, bool(body.get("force")))
         if conflicts:
             return 409, {"code": "retouch_conflict", "conflicts": conflicts, **retouch_json(con, a["id"], photo_id)}
