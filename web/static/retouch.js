@@ -400,7 +400,9 @@
       [(1 + 0.06 * warm) * (1 + 0.05 * rosy), 1 - 0.025 * rosy, (1 - 0.06 * warm) * (1 + 0.01 * rosy)], 1 - 0.06 * Math.max(whiten, 0) + 0.1 * rosy];
     if (whiten || warm || rosy) {
       const [inc, exc] = skin();
-      layers.push(["color", inc, exc, ...R(0.06 * s, tone[0]), R(...tone[1]), [0, 0, 0], ...R(tone[2], 0, 0)]);
+      // 臉的輪廓在下巴底下沒有天然的邊（脖子也是皮膚），調得越重色差越明顯：羽化跟著強度放寬，最重時約 2 倍
+      const strong = Math.max(Math.abs(whiten), Math.abs(warm), Math.abs(rosy));
+      layers.push(["color", inc, exc, ...R(Math.min(0.1, 0.06 * s * (1 + strong)), tone[0]), R(...tone[1]), [0, 0, 0], ...R(tone[2], 0, 0)]);
     }
     // 身體：把露出來的皮膚拉到和臉一樣的顏色（統一），或整個調亮調暗（美白）
     const match = amount("bodyMatch"), bodyWhiten = amount("bodyWhiten");
