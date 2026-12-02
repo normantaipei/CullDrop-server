@@ -838,8 +838,24 @@
     const iw = img.naturalWidth, short = Math.min(iw, img.naturalHeight);
     const near = (lm) => { const b = boxOf(lm), w = b[2] - b[0], h = b[3] - b[1]; return inBox([b[0] - w * 0.4, b[1] - h * 0.5, b[2] + w * 0.4, b[3] + h * 0.3], x, y); };
     const sizes = [0.07, 0.1, 0.15, 0.2, 0.4, 0.8];
-    for (const a of [0, 30, -30, 60, -60, 90, -90]) {
-      for (const f of a ? sizes.slice(0, 4) : sizes) {
+    // 很小的臉（側臉低頭、遠景）模型只在特定幾種裁切下認得：差幾個像素就整個抓不到，或只抓到半張臉（框到鼻子為止），
+    // 或在旁邊的牆、頭髮上看出一張假臉。所以不要抓到第一個就收：原方向先把每種大小、
+    // 裁切中心往上挪 0/7/14/21%（低頭的臉，使用者點的「臉中間」常在鼻子下面）都跑完，
+    // 再挑「框的中心離點的位置最近（用框的大小算比例）」的那張；真的臉通常正好在手指下，假臉、半張臉會偏一邊
+    const offset = (lm) => { const b = boxOf(lm), s = Math.max(b[2] - b[0], b[3] - b[1]); return Math.hypot((b[0] + b[2]) / 2 - x, (b[1] + b[3]) / 2 - y) / s; };
+    let best = null, bestD = Infinity;
+    for (const f of sizes) {
+      const side = short * f;
+      for (const up of [0, 0.07, 0.14, 0.21]) {
+        const lm = landmarksAt(img, vision.loose, x * iw, y * iw - side * up, side, 0);
+        if (!lm || !near(lm)) continue;
+        const d = offset(lm);
+        if (d < bestD) { best = lm; bestD = d; }
+      }
+    }
+    if (best) return best;
+    for (const a of [30, -30, 60, -60, 90, -90]) {
+      for (const f of sizes.slice(0, 4)) {
         const lm = landmarksAt(img, vision.loose, x * iw, y * iw, short * f, a * Math.PI / 180);
         if (lm && near(lm)) return lm;
       }
