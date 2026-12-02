@@ -24,10 +24,10 @@
 | `POST /api/share/{key}/retouch/{photo_id}/landmarks` | 補特徵點，不會多一筆紀錄。body 見表格下方說明 |
 | `GET/HEAD /media/{key}/retouch/{commit}/{o\|p\|t\|s}/{photo_id}` | 修容後的圖：`o` 是原尺寸 JPG（下載檔名 `<原檔名>_retouch.jpg`），`p` 是預覽 JPG，`t`／`s` 是縮圖 WebP。網址帶著那一筆的 id，內容不會變，所以用 immutable 快取 |
 | `GET /api/share/{key}/zip?min_stars=&fmt=jpg\|raw\|all` | `jpg` 和 `all` 會為每張修過的照片多放一個 `<原檔名>_retouch.jpg`；`raw` 不放 |
-| `GET /vendor/{version}/{name}` | 修容用的 MediaPipe 檔案（已拿掉送去 Google 的使用紀錄）。`version` 要從分享 JSON 的 `album.retouch.vendor` 拿，不要寫死。不認得的 version 或檔名回 404；伺服器還沒準備好（模型下載失敗）回 503 |
+| `GET /vendor/{version}/{name}` | 修容用的 MediaPipe 檔案（已拿掉送去 Google 的使用紀錄）。路徑要從分享 JSON（`GET /api/share/{key}`）最上層的 `retouch.vendor` 拿（例如 `/vendor/mediapipe-1.2.3-nolog1`，後面再接檔名），不要寫死；沒開修容時 `retouch` 是 `null`（app 用的 `/api/manage/albums/{slug}` 也有同一個欄位）。不認得的 version 或檔名回 404；伺服器還沒準備好（模型下載失敗）回 503 |
 
 ### 存檔 body
-`{"parent": 開始改時的那一筆或 null, "author": 名字 1～24 字, "message"?: 說明（最多 120 字）, "faces": {臉 id: 臉 或 null（重設這張臉）}, "force"?: true, "landmarks"?: {臉 id: [478×2 個數字]}}`
+`{"parent": 開始改時的那一筆或 null, "author": 名字 1～24 字, "message"?: 說明（存的時候會拿掉控制字元、把連續空白併成一個，超過 120 字的部分會直接截掉，不會回錯誤）, "faces": {臉 id: 臉 或 null（重設這張臉）}, "force"?: true, "landmarks"?: {臉 id: [478×2 個數字]}}`
 - `faces` 只放這次有動的臉。別人在這段時間改的其他臉，會自動併進來。
 - 新加的臉跟現有的臉框重疊（IoU > 0.4）時，算同一張臉。
 - 他動的臉在這段時間也被別人改過，回 409：`{"code": "retouch_conflict", "conflicts": [臉 id], "detail", …最新的整份資料}`。同樣的內容帶 `force: true` 再送一次，就會用他的版本。
