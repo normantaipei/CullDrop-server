@@ -24,6 +24,10 @@ for i, color in enumerate([(200, 80, 80), (80, 200, 80), (80, 80, 200)], 1):
 (tmp / "DSC00001.ARW").write_bytes(b"II*\x00" + b"\x08\x00\x00\x00" + b"\x00" * 5000)
 (tmp / "capt0009.ARW").write_bytes(b"II*\x00" + b"\x08\x00\x00\x00" + b"\x01" * 5000)   # 先到的 RAW，等 JPG 來配
 PYEOF
+# 修容的 MediaPipe 檔先放假的（全部都放，伺服器才不會去外網下載）。.nolog = 拿掉 Google 使用紀錄的版本，瀏覽器只該拿到它
+V=$TMP/data/vendor/mediapipe-1.2.3; mkdir -p $V
+for f in vision_wasm_internal.js vision_wasm_internal.wasm face_landmarker.task blaze_face_short_range.tflite pose_landmarker_full.task selfie_multiclass_256x256.tflite; do echo "fake $f" > $V/$f; done
+echo 'ORIGINAL url:"https://odml.pa.googleapis.com/v1/log"' > $V/vision_bundle.mjs; echo 'PATCHED' > $V/vision_bundle.mjs.nolog
 
 (cd "$ROOT/server" && CULLDROP_DATA=$TMP/data CULLDROP_NAS_DIR=$TMP/nas CULLDROP_NAS_POLL=0.2 CULLDROP_TRUSTED_PROXIES=127.0.0.1 CULLDROP_DEVICE_TOKENS="iphone:devtok,ipad:tok2" CULLDROP_PUBLIC_URL=https://photos.test CULLDROP_RETOUCH=1 CULLDROP_WEB=$ROOT/web \
   $PY -m uvicorn app.main:app --host 127.0.0.1 --port $PORT > $TMP/server.log 2>&1 &)
@@ -566,10 +570,26 @@ chk "$(curl -s -H 'Content-Type: application/json' -d '{"parent":null,"author":"
 rt '{"commit":null,"author":"x"}' $RU/restore >/dev/null
 chk "$(rtc '{"author":"x","faces":{"faceaaaa":{"box":[0.2,0.2,0.4,0.4],"prims":[["m",0.3,0.3,0.05,0.04,0]]}}}')" 400 "can't push further than half the radius"
 chk "$(rtc "{\"author\":\"x\",\"faces\":{\"BAD ID\":$FA}}")" 400 "bad face id → 400"
-chk "$(rtc "{\"author\":\"x\",\"parent\":\"000000000000\",\"faces\":{\"faceaaaa\":$FA}}")" 404 "unknown parent → 404"
+# 開始改時的那一筆已經被清掉（每張只留 500 筆）：不回 404，當作從空白開始合併——別人的臉有不同版本就 409 讓他決定
+rp() { curl -s -H 'X-Forwarded-For: 10.9.9.9' -H 'Content-Type: application/json' -d "$1" ${2:-$RU}; }
+rpc() { curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.9.9.9' -H 'Content-Type: application/json' -d "$1" ${2:-$RU}; }
+P1=$(rp "{\"parent\":null,\"author\":\"阿明\",\"faces\":{\"faceaaaa\":$FA}}" | j 'd["head"]')
+P2=$(rp "{\"parent\":\"$P1\",\"author\":\"小美\",\"faces\":{\"faceaaaa\":$FA2}}" | j 'd["head"]')
+$PY -c "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DELETE FROM retouch_commits WHERE id=?', (sys.argv[2],)); c.commit()" "$TMP/data/culldrop.db" "$P1"
+chk "$(rp "{\"author\":\"阿明\",\"parent\":\"$P1\",\"faces\":{\"faceaaaa\":$FA}}" | j '(d["code"], d["conflicts"], d["head"] == "'$P2'")')" "('retouch_conflict', ['faceaaaa'], True)" "pruned parent, same face changed since → 409 with the latest state, not 404"
+chk "$(rp "{\"author\":\"阿明\",\"parent\":\"$P1\",\"faces\":{\"facebbbb\":$FB}}" | j 'sorted(d["state"])')" "['faceaaaa', 'facebbbb']" "pruned parent, another face → merges on top"
+chk "$(rp "{\"author\":\"阿明\",\"parent\":\"$P1\",\"force\":true,\"faces\":{\"faceaaaa\":$FA}}" | j 'd["state"]["faceaaaa"]["params"]')" "{'slim': 40.0}" "pruned parent + force → mine wins"
+chk "$(rpc "{\"author\":\"x\",\"parent\":\"000000000000\",\"faces\":{\"facecccc\":$FA2}}")" 409 "an unknown parent is treated the same way (a new id over the same face → 409, not 404)"
+chk "$(rpc "{\"commit\":\"$P1\",\"author\":\"阿明\"}" $RU/restore)" 404 "restoring to a pruned commit is still 404"
+rp '{"commit":null,"author":"x"}' $RU/restore >/dev/null
 chk "$(curl -s -H 'Accept-Language: en' -H 'Content-Type: application/json' -d "{\"author\":\"\",\"faces\":{\"faceaaaa\":$FA}}" $RU | j 'd["detail"]')" "The name must be 1 to 24 characters" "a name is required, errors are localized"
 chk "$(rtc "{\"author\":\"x\",\"faces\":{\"faceaaaa\":$FA}}" $B/api/share/nokey/retouch/$RP)" 404 "unknown share key → 404"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/vendor/mediapipe-0.0.0/vision_bundle.mjs)" 404 "only the pinned vendor files are served"
+# MediaPipe 會把使用紀錄送去 Google：瀏覽器拿到的是拿掉這段的版本，換了網址（舊網址的原版被當 immutable 快取著）
+chk "$(curl -s $B/api/share/$RK | j 'd["retouch"]["vendor"]')" "/vendor/mediapipe-1.2.3-nolog1" "vendor url moved so cached bundles with telemetry are not reused"
+chk "$(curl -s $B/vendor/mediapipe-1.2.3-nolog1/vision_bundle.mjs)" "PATCHED" "the bundle served has the Google usage logging removed"
+chk "$(curl -s $B/vendor/mediapipe-1.2.3/vision_bundle.mjs)" "PATCHED" "…also on the old url (apps remember it)"
+chk "$(curl -s $B/vendor/mediapipe-1.2.3-nolog1/face_landmarker.task)" "fake face_landmarker.task" "models are served as downloaded"
 # 皮膚、膚色的圖層也跟著紀錄走，輸出時先調色再變形
 FL='{"box":[0.2,0.2,0.4,0.4],"params":{"smooth":60,"whiten":30},"shapes":{"oval":[0.22,0.22,0.38,0.22,0.38,0.38,0.22,0.38]},"layers":[["band",["oval"],[],0.004,0.001,0.01,0.6,0.02,0.1],["color",["oval"],[],0.004,0.8,[1,1,1],[0,0,0],0.95,0,0]]}'
 R=$(rt "{\"parent\":null,\"author\":\"小美\",\"faces\":{\"faceaaaa\":$FL}}"); C6=$(echo $R | j 'd["head"]')
@@ -593,7 +613,7 @@ x0, y0, x1, y1 = ImageChops.difference(a, b).point(lambda v: 255 if v > 24 else 
 print(470 <= x0 <= 500 and 300 <= y0 <= 340 and 700 <= x1 <= 730 and 620 <= y1 <= 660)")" "True" "render with body prims: only the body area moves"
 chk "$(rtc '{"author":"x","faces":{"facecccc":{"box":[0.45,0.1,0.55,0.25],"body":[["c",0.5,0.3,0.5,0.5,0.1,-0.9,0.04,0.04]]}}}')" 400 "body prim out of range → 400"
 rt "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
-echo "— 修容的特徵點：跟著存檔帶上來、讀紀錄時回來、格式不對的略過、只留現在有修的臉"
+echo "— 修容的特徵點：跟著存檔帶上來、讀紀錄時回來、存檔帶的格式不對就略過、補的格式不對回 400、只留現在有修的臉"
 # 這一段的寫入算在另一個來源 IP 上：整份測試的修容寫入已經接近每分鐘的上限
 rtl() { curl -s -H 'X-Forwarded-For: 10.7.7.7' -H 'Content-Type: application/json' -d "$1" ${2:-$RU}; }
 rtlc() { curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.7.7.7' -H 'Content-Type: application/json' -d "$1" ${2:-$RU}; }
@@ -609,11 +629,33 @@ C9=$(rtl "{\"parent\":\"$C8\",\"author\":\"阿明\",\"faces\":{\"facebbbb\":$FB2
 chk "$(curl -s $RU | j 'sorted(d["landmarks"])')" "['faceaaaa']" "a face saved without landmarks has none yet"
 chk "$(rtl "{\"landmarks\":{\"facebbbb\":$LM2}}" $RU/landmarks | j '(d["added"], d["known"])')" "(1, ['faceaaaa', 'facebbbb'])" "backfill adds the missing one"
 chk "$(curl -s $RU | j '(d["head"] == "'$C9'", len(d["commits"]) , d["landmarks"]["facebbbb"][:2])' | sed 's/, [0-9]*, /, N, /')" "(True, N, [0.7, 0.25])" "…without making a commit"
-chk "$(rtlc '{"landmarks":{"facebbbb":[1,2,3]}}' $RU/landmarks)" 200 "a malformed entry is skipped, not an error"
+# 補特徵點收到不合法的資料：400 並說明原因（合法但沒收才是 200 added:0）
+lmerr() { curl -s -H 'X-Forwarded-For: 10.7.7.7' -H "Accept-Language: ${2:-zh-TW}" -H 'Content-Type: application/json' -d "$1" $RU/landmarks | j 'd["detail"]'; }
+chk "$(rtlc '{"landmarks":{"facebbbb":[1,2,3]}}' $RU/landmarks)" 400 "a malformed backfill is a 400, not a silent added:0"
+chk "$(lmerr '{"landmarks":{"facebbbb":[1,2,3]}}')" "每張臉要有 478 個特徵點（956 個數字）" "…saying the point count is wrong"
+chk "$(lmerr '{"landmarks":{"facebbbb":[1,2,3]}}' en)" "Each face needs 478 landmarks (956 numbers)" "…localized (en)"
+chk "$(lmerr '{}' ja)" "特徴点データは「顔 ID → 座標」のオブジェクトにしてください" "missing landmarks → 400 (ja)"
+chk "$(lmerr '{"landmarks":[]}')" "特徵點資料要是「臉 id → 座標」的物件" "landmarks not an object → 400"
+chk "$(lmerr "{\"landmarks\":{\"BAD ID\":$LM2}}" en)" "Invalid face id: BAD ID" "bad face id → 400"
+chk "$(lmerr "{\"landmarks\":{\"facebbbb\":$(echo $LM2 | sed 's/0.7/"x"/')}}")" "特徵點座標要是數字" "non-number → 400"
+chk "$(lmerr "{\"landmarks\":{\"facebbbb\":$(echo $LM2 | sed 's/0.7/9/')}}")" "特徵點超出照片範圍" "outside the photo → 400"
+chk "$(lmerr "$($PY -c 'import json; print(json.dumps({"landmarks": {f"face{i:04d}": [1] for i in range(65)}}))')" en)" "Landmarks for up to 64 faces at a time" "too many faces → 400"
+chk "$(rtl "{\"landmarks\":{\"facenone\":$LM2}}" $RU/landmarks | j 'd["added"]')" 0 "valid but not taken (face not retouched) → 200 added:0"
+chk "$(rtlc "{\"parent\":\"$C9\",\"author\":\"阿明\",\"faces\":{\"facebbbb\":$FB2},\"landmarks\":{\"facebbbb\":[1,2,3]}}")" 200 "a save with malformed landmarks still saves (they are skipped there)"
 rtl "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
 chk "$(curl -s $RU | j 'd["landmarks"]')" "{}" "a face that is no longer retouched has none"
 chk "$(rtl "{\"commit\":\"$C8\",\"author\":\"阿明\"}" $RU/restore | j 'len(d["landmarks"].get("faceaaaa", []))')" 956 "restoring the face brings its landmarks back"
 rtl "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
+echo "— 修容限流：自動補特徵點和使用者存檔各算各的額度"
+rq() { curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.8.8.8' -H 'Content-Type: application/json' -d "$1" $2; }
+LMOK="{\"landmarks\":{\"faceaaaa\":$LM}}"
+N429=0; for i in $(seq 40); do [ "$(rq "$LMOK" $RU/landmarks)" = 429 ] && N429=$((N429+1)); done
+chk "$N429" 0 "40 landmark backfills in a minute are not throttled"
+chk "$(rq '{"author":"x","faces":{}}' $RU)" 400 "…and do not use up the save quota (the save is checked, not 429)"
+for i in $(seq 29); do rq '{"author":"x","faces":{}}' $RU >/dev/null; done
+chk "$(rq '{"author":"x","faces":{}}' $RU)" 429 "the 31st save in a minute is throttled"
+chk "$(curl -s -i -H 'X-Forwarded-For: 10.8.8.8' -H 'Content-Type: application/json' -d '{"author":"x","faces":{}}' $RU | grep -i '^retry-after' | tr -d '\r' | tr A-Z a-z)" "retry-after: 60" "…with Retry-After"
+chk "$(rq "$LMOK" $RU/landmarks)" 200 "landmarks still go through while saves are throttled"
 echo "— 調色紀錄（app 用）：要裝置 token、存一筆、一樣的不重複、還原、刪照片一起清"
 DU=$B/api/share/$RK/develop/$RP
 dv() { curl -s -H "$T" -H 'Content-Type: application/json' -d "$1" "${2:-$DU}"; }

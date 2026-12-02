@@ -1242,7 +1242,7 @@ def manage_album(slug: str, request: Request, authorization: Optional[str] = Hea
                     p["look_w"], p["look_h"] = looks[p["id"]][2], looks[p["id"]][3]
         # retouch：這台有沒有開修容（和 /api/share 同一個格式；app 用它決定要不要出現「修容」）
         return {**album_json(con, a), "photos": photos, "cameras": camera_names(con),
-                "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_VERSION}"} if RETOUCH else None}
+                "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_PATH}"} if RETOUCH else None}
 
 
 @app.patch("/api/manage/albums/{slug}")
@@ -1663,7 +1663,7 @@ def share_album(key: str):
     used = {p["camera"] for p in photos}
     return {"title": title, "shoot_date": a["shoot_date"], "photos": photos, "people": [],
             "cameras": {k: v["name"] for k, v in cams.items() if k in used}, "live": False, "pending": 0, "updated_at": a["updated_at"],
-            "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_VERSION}"} if RETOUCH else None}
+            "retouch": {"vendor": f"/vendor/{RETOUCH_VENDOR_PATH}"} if RETOUCH else None}
 
 
 @app.api_route("/media/{key}/{kind}/{photo_id}", methods=["GET", "HEAD"])
@@ -1775,7 +1775,10 @@ def _quote(s: str) -> str:
 RETOUCH_KINDS = {"o": ("jpg", 0, "JPEG"), "p": ("jpg", PREVIEW_EDGE, "JPEG"), "t": ("webp", THUMB_EDGE, "WEBP"), "s": ("webp", SMALL_EDGE, "WEBP")}
 RETOUCH_MAX_BODY = 512 * 1024
 RETOUCH_KEEP = 500             # 每張照片留最近幾筆紀錄
-RETOUCH_RATE = (30, 60.0)      # 每個 IP 多久內最多存幾次
+RETOUCH_RATE = (30, 60.0)      # 每個 IP 多久內最多存幾次（存檔、還原）
+# 補特徵點是返圖頁打開照片時自動送的，使用者沒按任何東西：另外計，不能吃掉使用者存檔的額度。
+# 每次最多 3 張臉、不產生紀錄，所以給寬一點。
+RETOUCH_LANDMARKS_RATE = (120, 60.0)
 COMMIT_RE = re.compile(r"^[0-9a-f]{12}$")
 _retouch_hits: dict = {}
 _retouch_render = threading.Semaphore(1)   # 原尺寸輸出吃記憶體，一次一張
@@ -1795,6 +1798,19 @@ RETOUCH_VENDOR = {
     # 人體骨架（肩膀、手肘、髖、膝在哪）：定出脖子的位置，以及身體那一組滑桿要動哪裡。9MB，調脖子或身體才會來拿
     "pose_landmarker_full.task": (f"{_MODELS}/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task", "5134a3aad27a58b93da0088d431f366da362b44e3ccfbe3462b3827a839011b1", "application/octet-stream"),
     "selfie_multiclass_256x256.tflite": (f"{_MODELS}/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite", "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0", "application/octet-stream"),
+}
+
+# MediaPipe 的 JS 會把使用紀錄（哪個 task、跑了幾次、花多久；不含照片）每 60 秒 POST 到 Google（odml.pa.googleapis.com/v1/log），
+# 沒有選項可以關。我們給瀏覽器的是改過的版本：送紀錄的 flush() 直接清空不送，網址也拿掉。
+# 改法是固定的字串替換，前後都核對 SHA-256；MediaPipe 換版本時要重新確認這兩段字串還在、重算 sha。
+# 網址多一段 -nolog1：瀏覽器把舊網址的原版當 immutable 快取著，換網址才會重新來拿。舊網址（app 可能記著）也給改過的版本。
+RETOUCH_VENDOR_PATH = f"{RETOUCH_VENDOR_VERSION}-nolog1"
+RETOUCH_VENDOR_PATCH = {
+    "vision_bundle.mjs": (
+        [("flush(t,e){if(this.error)", "flush(t,e){this.i=[];t?.();return;if(this.error)"),
+         ('url:"https://odml.pa.googleapis.com/v1/log"', 'url:""')],
+        "8e6882ef75bc82d26ab2773b6bc5dceae5300f657c0515b2781024a8f6f7ce00",
+    ),
 }
 
 
@@ -1828,6 +1844,29 @@ def retouch_vendor(name: str) -> Path:
     return dst
 
 
+def retouch_vendor_served(name: str) -> Path:
+    """給瀏覽器的檔案：大部分就是原檔；RETOUCH_VENDOR_PATCH 裡的用原檔改出一份 <名字>.nolog（拿掉送去 Google 的使用紀錄）。"""
+    src = retouch_vendor(name)
+    if name not in RETOUCH_VENDOR_PATCH:
+        return src
+    edits, sha = RETOUCH_VENDOR_PATCH[name]
+    dst = src.with_name(f"{name}.nolog")
+    if dst.exists():
+        return dst
+    text = src.read_text(encoding="utf-8")
+    for old, new in edits:
+        if text.count(old) != 1:
+            raise ValueError(f"{name} 找不到要改的地方（MediaPipe 換版本了？）")
+        text = text.replace(old, new)
+    data = text.encode("utf-8")
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise ValueError(f"{name} 改完的 SHA-256 不符")
+    tmp = dst.with_name(f"{dst.name}.{secrets.token_hex(4)}.part")
+    tmp.write_bytes(data)
+    os.replace(tmp, dst)
+    return dst
+
+
 _retouch_vendor_warmed = threading.Event()
 
 
@@ -1842,13 +1881,14 @@ def retouch_vendor_warm():
 
 @app.api_route("/vendor/{version}/{name}", methods=["GET", "HEAD"])
 def vendor_file(version: str, name: str):
-    if not RETOUCH or version != RETOUCH_VENDOR_VERSION or name not in RETOUCH_VENDOR:
+    # 舊網址（RETOUCH_VENDOR_VERSION）也收：舊版返圖頁、app 記著的 vendor 還是這個
+    if not RETOUCH or version not in (RETOUCH_VENDOR_PATH, RETOUCH_VENDOR_VERSION) or name not in RETOUCH_VENDOR:
         raise HTTPException(404)
     if not _retouch_vendor_warmed.is_set():
         _retouch_vendor_warmed.set()
         threading.Thread(target=retouch_vendor_warm, daemon=True, name="retouch-vendor").start()
     try:
-        path = retouch_vendor(name)
+        path = retouch_vendor_served(name)
     except Exception:
         raise HTTPException(503, "臉部模型下載失敗，伺服器要能連外網")
     return FileResponse(path, media_type=RETOUCH_VENDOR[name][2], headers=IMMUTABLE)
@@ -1976,6 +2016,24 @@ def retouch_landmarks_clean(raw, aspect: float) -> dict:
     return out
 
 
+def retouch_landmarks_check(raw, aspect: float) -> dict:
+    """補特徵點端點用：格式不對就 400 並說明哪裡不對（存檔帶的特徵點仍用上面那個寬鬆的，不因為它讓存檔失敗）。"""
+    if not isinstance(raw, dict) or not raw:
+        raise HTTPException(400, "特徵點資料要是「臉 id → 座標」的物件")
+    if len(raw) > retouch.MAX_FACES:
+        raise HTTPException(400, f"一次最多 {retouch.MAX_FACES} 張臉的特徵點")
+    for fid, pts in raw.items():
+        if not retouch.FACE_ID_RE.match(fid):
+            raise HTTPException(400, f"臉的 id 格式不對：{fid[:40]}")
+        if not isinstance(pts, list) or len(pts) != RETOUCH_LANDMARKS * 2:
+            raise HTTPException(400, f"每張臉要有 {RETOUCH_LANDMARKS} 個特徵點（{RETOUCH_LANDMARKS * 2} 個數字）")
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in pts):
+            raise HTTPException(400, "特徵點座標要是數字")
+        if not all(-1 <= pts[i] <= 2 and -1 <= pts[i + 1] <= aspect + 1 for i in range(0, len(pts), 2)):
+            raise HTTPException(400, "特徵點超出照片範圍")
+    return retouch_landmarks_clean(raw, aspect)
+
+
 def retouch_landmarks_put(con, album_id: int, photo_id: str, landmarks: dict, state: dict, only_missing: bool = False) -> int:
     """記下這幾張臉的特徵點，回傳記了幾張。only_missing：已經有的不蓋（補舊資料用，存檔的人那一份才算數）。"""
     now, n = time.time(), 0
@@ -2014,16 +2072,18 @@ def retouch_author(value) -> str:
     return name
 
 
-def retouch_throttle(request: Request):
+def retouch_throttle(request: Request, bucket: str = "save"):
+    """bucket：save（存檔、還原）／landmarks（自動補特徵點），各算各的。"""
+    limit, window = RETOUCH_LANDMARKS_RATE if bucket == "landmarks" else RETOUCH_RATE
     ip, now = client_ip(request), time.time()
     if len(_retouch_hits) > 10000:
         _retouch_hits.clear()
-    rec = _retouch_hits.setdefault(ip, [0, now])
-    if now - rec[1] > RETOUCH_RATE[1]:
+    rec = _retouch_hits.setdefault((bucket, ip), [0, now])
+    if now - rec[1] > window:
         rec[0], rec[1] = 0, now
     rec[0] += 1
-    if rec[0] > RETOUCH_RATE[0]:
-        raise HTTPException(429, "存得太頻繁，等一下再試", headers={"Retry-After": str(int(RETOUCH_RATE[1]))})
+    if rec[0] > limit:
+        raise HTTPException(429, "存得太頻繁，等一下再試", headers={"Retry-After": str(int(window))})
 
 
 async def retouch_body(request: Request) -> dict:
@@ -2095,7 +2155,15 @@ def _retouch_save(key: str, photo_id: str, body: dict):
         except retouch.Invalid:
             raise HTTPException(400, "修容資料格式錯誤")
         head, head_state = retouch_head(con, a["id"], photo_id)
-        base = head_state if parent == head else retouch_state(con, a["id"], photo_id, parent) if parent else {}
+        if parent == head:
+            base = head_state
+        elif parent:
+            row = con.execute("SELECT state FROM retouch_commits WHERE id=? AND album_id=? AND photo_id=?", (parent, a["id"], photo_id)).fetchone()
+            # 開始改時的那一筆已經被清掉（每張只留 RETOUCH_KEEP 筆）：不知道他當時看到什麼，當作從空白開始合併。
+            # 他動的臉現在有別人的版本而且不一樣就算撞到（409，讓他選），沒人動過的臉照常存；不回 404 讓他的修改整個存不進去。
+            base = json.loads(row["state"]) if row else {}
+        else:
+            base = {}
         state, changed, conflicts = retouch.merge(base, head_state, changes, bool(body.get("force")))
         if conflicts:
             return 409, {"code": "retouch_conflict", "conflicts": conflicts, **retouch_json(con, a["id"], photo_id)}
@@ -2136,10 +2204,10 @@ def retouch_published(album_id: int, photo_id: str, head: str, state: dict):
         threading.Thread(target=retouch_warm, args=(album_id, photo_id, head, state), daemon=True, name="retouch").start()
 
 
-async def _retouch_write(handler, key: str, photo_id: str, request: Request):
+async def _retouch_write(handler, key: str, photo_id: str, request: Request, bucket: str = "save"):
     if not RETOUCH:
         raise HTTPException(404, "修容沒有開啟")
-    retouch_throttle(request)
+    retouch_throttle(request, bucket)
     body = await retouch_body(request)
     status, out = await run_in_threadpool(handler, key, photo_id, body)
     if status == 409:
@@ -2161,8 +2229,9 @@ def _retouch_landmarks(key: str, photo_id: str, body: dict):
         a, r = retouch_photo(con, key, photo_id)
         if not r["width"] or not r["height"]:
             raise HTTPException(400, "修容資料格式錯誤")
+        landmarks = retouch_landmarks_check(body.get("landmarks"), r["height"] / r["width"])
         _, state = retouch_head(con, a["id"], photo_id)
-        added = retouch_landmarks_put(con, a["id"], photo_id, retouch_landmarks_clean(body.get("landmarks"), r["height"] / r["width"]), state, only_missing=True)
+        added = retouch_landmarks_put(con, a["id"], photo_id, landmarks, state, only_missing=True)
         rows = con.execute("SELECT face_id FROM retouch_landmarks WHERE album_id=? AND photo_id=?", (a["id"], photo_id)).fetchall()
     return 200, {"added": added, "known": sorted(x["face_id"] for x in rows if x["face_id"] in state)}
 
@@ -2171,7 +2240,7 @@ def _retouch_landmarks(key: str, photo_id: str, body: dict):
 async def retouch_landmarks(key: str, photo_id: str, request: Request):
     """補特徵點，不多一筆紀錄。body：{"landmarks": {臉 id: [x0, y0, …（478 點）]}}。
     只收現在有修、而且還沒有特徵點的臉（有這個功能之前存的）：誰打開照片、認得那張臉，就順手補上，之後別台裝置不用再找。"""
-    return await _retouch_write(_retouch_landmarks, key, photo_id, request)
+    return await _retouch_write(_retouch_landmarks, key, photo_id, request, "landmarks")
 
 
 @app.post("/api/share/{key}/retouch/{photo_id}/restore")
