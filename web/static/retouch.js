@@ -789,30 +789,34 @@
   const inBox = (b, x, y) => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3];
   const tick = () => new Promise((r) => setTimeout(r, 0));
 
-  /** 把圖的一塊正方形畫到畫布上（超出圖的部分留黑），回傳畫布 */
+  /** 把圖的一塊正方形畫到畫布上（超出圖的部分留黑），回傳那塊的像素（ImageData）。
+   * 不直接把畫布交給模型：同一個畫布連續重畫後馬上交給 MediaPipe，保險起見先讀成像素，確定模型拿到的是這次畫的內容
+   * （查 Safari 誤抓時加的；實測 Safari 送進模型的裁切是對的，誤抓的原因不是這個，見 isFace）。 */
   const scratch = document.createElement("canvas");
+  const scratchCtx = () => scratch.getContext("2d", { willReadFrequently: true });
+  const pixels = (size) => scratchCtx().getImageData(0, 0, size, size);
   function cropTo(img, x, y, side, size) {
     scratch.width = scratch.height = size;
-    const ctx = scratch.getContext("2d");
+    const ctx = scratchCtx();
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, size, size);
     const sx0 = Math.max(0, x), sy0 = Math.max(0, y), sx1 = Math.min(img.naturalWidth, x + side), sy1 = Math.min(img.naturalHeight, y + side);
     if (sx1 > sx0 && sy1 > sy0) {
       const k = size / side;
       ctx.drawImage(img, sx0, sy0, sx1 - sx0, sy1 - sy0, (sx0 - x) * k, (sy0 - y) * k, (sx1 - sx0) * k, (sy1 - sy0) * k);
     }
-    return scratch;
+    return pixels(size);
   }
 
-  /** 以 (cx, cy) 為中心、轉 a 弧度切一塊正方形（轉正給模型看），回傳畫布 */
+  /** 以 (cx, cy) 為中心、轉 a 弧度切一塊正方形（轉正給模型看），回傳像素 */
   function cropTurned(img, cx, cy, side, size, a) {
     scratch.width = scratch.height = size;
-    const ctx = scratch.getContext("2d");
+    const ctx = scratchCtx();
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, size, size);
     ctx.save();
     ctx.translate(size / 2, size / 2); ctx.rotate(-a); ctx.scale(size / side, size / side); ctx.translate(-cx, -cy);
     ctx.drawImage(img, 0, 0);
     ctx.restore();
-    return scratch;
+    return pixels(size);
   }
 
   /** 在 (cx, cy) 附近 side 大小的範圍找特徵點（px）；a 是先把這塊轉幾度再找（歪頭、低頭、躺姿）。回傳等比座標的 478 個點，找不到是 null */
@@ -843,24 +847,44 @@
     // 裁切中心往上挪 0/7/14/21%（低頭的臉，使用者點的「臉中間」常在鼻子下面）都跑完，
     // 再挑「框的中心離點的位置最近（用框的大小算比例）」的那張；真的臉通常正好在手指下，假臉、半張臉會偏一邊
     const offset = (lm) => { const b = boxOf(lm), s = Math.max(b[2] - b[0], b[3] - b[1]); return Math.hypot((b[0] + b[2]) / 2 - x, (b[1] + b[3]) / 2 - y) / s; };
-    let best = null, bestD = Infinity;
+    const found = [];
     for (const f of sizes) {
       const side = short * f;
       for (const up of [0, 0.07, 0.14, 0.21]) {
         const lm = landmarksAt(img, vision.loose, x * iw, y * iw - side * up, side, 0);
-        if (!lm || !near(lm)) continue;
-        const d = offset(lm);
-        if (d < bestD) { best = lm; bestD = d; }
+        if (lm && near(lm)) found.push({ lm, d: offset(lm) });
       }
     }
-    if (best) return best;
+    found.sort((p, q) => p.d - q.d);
+    for (const c of found) if (isFace(img, vision, c.lm, 0)) return c.lm;
     for (const a of [30, -30, 60, -60, 90, -90]) {
       for (const f of sizes.slice(0, 4)) {
         const lm = landmarksAt(img, vision.loose, x * iw, y * iw, short * f, a * Math.PI / 180);
-        if (lm && near(lm)) return lm;
+        if (lm && near(lm) && isFace(img, vision, lm, a * Math.PI / 180)) return lm;
       }
     }
     return null;
+  }
+
+  /** 誤抓防線（白花、衣服圖案被寬鬆的特徵點模型看成臉；Chrome 和 Safari 都會）。
+   * 特徵點模型一定會輸出一張臉的形狀，看不出是不是真的臉，所以改問另一個模型（BlazeFace 偵測器，有信心分數）：
+   * 把那張臉擺到正中間（轉過角度的也轉正），留 1.4／1.8／2.6 倍的邊各看一次，有一次在正中間看到臉、分數 0.7 以上才算。
+   * 實測（相簿 4 第 6 張、相簿 1 第 16 張、相簿 4 第 18 張）：真的臉最高分 0.72～0.87；白花 0.65～0.67。
+   * 門檻離白花不遠，遇到新的誤抓或抓不到要回來看這裡。
+   * （不用嚴格的特徵點模型複查：很小的側臉它怎麼框都認不出來，而且白花它在 Safari 也認成臉。） */
+  function isFace(img, vision, lm, a) {
+    const iw = img.naturalWidth, b = boxOf(lm), s = Math.max(b[2] - b[0], b[3] - b[1]) * iw;
+    const cx = (b[0] + b[2]) / 2 * iw, cy = (b[1] + b[3]) / 2 * iw;
+    for (const k of [1.4, 1.8, 2.6]) {
+      const side = s * k, size = Math.round(clamp(side, 128, 256));
+      const px = a ? cropTurned(img, cx, cy, side, size, a) : cropTo(img, cx - side / 2, cy - side / 2, side, size);
+      for (const det of vision.detector.detect(px).detections || []) {
+        const r = det.boundingBox;
+        if (!r || ((det.categories[0] || {}).score || 0) < 0.7) continue;
+        if (Math.hypot(r.originX + r.width / 2 - size / 2, r.originY + r.height / 2 - size / 2) / size < 0.2) return true;
+      }
+    }
+    return false;
   }
 
   /** 整張圖找臉。偵測模型的輸入只有 128px，團照裡的臉太小會漏，所以切成大中小三種格子各找一次，再合併。 */
