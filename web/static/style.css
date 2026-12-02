@@ -91,7 +91,7 @@ body.rt-open { overflow: hidden; }
 .rt-face.on { border-color: var(--brand); border-width: 2px; }
 .rt-face.on span { background: var(--brand); }
 .rt-fit { position: absolute; left: 12px; bottom: 12px; background: rgba(38,38,44,0.85); }
-.rt-status { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); max-width: calc(100% - 200px); padding: 6px 12px; border-radius: 999px; background: rgba(20,20,22,0.88); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+.rt-status { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); max-width: calc(100% - 200px); padding: 6px 12px; border-radius: 14px; background: rgba(20,20,22,0.88); font-size: 12.5px; line-height: 1.4; width: max-content; text-align: center; overflow-wrap: anywhere; pointer-events: none; }  /* 長的提示折行，不截成刪節號 */
 .rt-status:empty { display: none; }
 .rt-banner { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; max-width: calc(100% - 24px); padding: 8px 10px 8px 14px; border-radius: 12px; background: rgba(30,30,34,0.95); border: 1px solid var(--line); font-size: 13px; }
 

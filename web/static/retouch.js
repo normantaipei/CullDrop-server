@@ -1690,7 +1690,10 @@
       for (const face of ordered()) {
         const node = el("div", "rt-face" + (face.id === S.sel ? " on" : "") + (isDirty(face) ? " dirty" : edited(face) ? " done" : ""));
         node.dataset.id = face.id;
-        node.append(el("span", "", faceLabel(face.id) + (face.by && edited(face) && !isDirty(face) ? ` · ${face.by}` : "")));
+        // 預覽某一版時，作者照那一版寫（那一版沒修這張臉就不寫），不是最新一版的
+        const by = S.preview ? (S.preview.state[face.id] || Object.values(S.preview.state).find((s) => s.box && iou(s.box, face.box) > 0.4) || {}).by
+          : face.by && edited(face) && !isDirty(face) ? face.by : "";
+        node.append(el("span", "", faceLabel(face.id) + (by ? ` · ${by}` : "")));
         overlay.append(node);
       }
       overlay.hidden = S.original;
