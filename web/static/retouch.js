@@ -906,7 +906,7 @@
       }
     }
     // 7 個角度都給不出特徵點（相簿 4 第 6 張被手臂遮住下半臉）：用偵測器的關鍵點把平均臉型擺上去，讓修容還是能用
-    return first ? fromKeypoints(first, iw) : null;
+    return first ? fromKeypoints(first, groups, iw, px, py) : null;
   }
 
   /** 哪些臉框夠確定是臉，最確定的排前面。兩種情況算：
@@ -944,31 +944,51 @@
     const d = Math.hypot(kp[1][1] - kp[0][1], kp[1][2] - kp[0][2]);
     return d > g.w * 0.25 && d < g.w * 0.7 ? d : 0;
   }
-  /** 用偵測器的關鍵點（兩眼、嘴）把平均臉型擺到臉框 g 上，回傳等比座標的 478 點；關鍵點不夠是 null。
-   * 兩眼決定位置、大小、角度；眼到嘴的距離決定臉的長短（限制在平均的 0.8～1.25 倍）。 */
-  function fromKeypoints(g, iw) {
-    const kp = g.kp;
-    if (!kp || kp.length < 4) return null;
+  /** 用偵測器的關鍵點（兩眼、嘴）把平均臉型擺到臉 first 上，回傳等比座標的 478 點；關鍵點不夠是 null。
+   * 不只看 first 一個角度：同一個位置、各角度的臉框（groups 裡和 first 重疊的）用「分數 × 票數」加權平均。
+   * 只看一個角度時框會被那個角度的誤差帶偏（相簿 3 第 19 張偏上包到頭髮；相簿 4 第 6 張在 app 裡偏左）。
+   * 兩眼決定位置、大小、角度；眼到嘴的距離決定臉的長短（限制在平均的 0.8～1.25 倍）。
+   * 最後確保使用者點的位置 (px, py) 在框裡：點的地方一定是臉。 */
+  function fromKeypoints(first, groups, iw, px, py) {
+    if (!first.kp || first.kp.length < 4) return null;
     if (!faceTemplate) {
       const n = FACE_TEMPLATE.split(",").map((s) => Number(s) / 200);
       faceTemplate = [];
       for (let i = 0; i < n.length; i += 2) faceTemplate.push([n[i], n[i + 1]]);
     }
-    const T = faceTemplate;
-    const [e1, e2] = kp[0][0] < kp[1][0] ? [kp[0], kp[1]] : [kp[1], kp[0]];   // 裁切（已轉正）裡左邊那隻眼
-    let d = Math.hypot(e2[1] - e1[1], e2[2] - e1[2]), ex, mx, my, sy = 1;
-    if (d > g.w * 0.25 && d < g.w * 0.7) {
-      ex = [(e2[1] - e1[1]) / d, (e2[2] - e1[2]) / d];
-      mx = (e1[1] + e2[1]) / 2; my = (e1[2] + e2[2]) / 2;
-      const ey = [-ex[1], ex[0]], mouthY = (T[13][1] + T[14][1]) / 2;
-      sy = clamp(((kp[3][1] - mx) * ey[0] + (kp[3][2] - my) * ey[1]) / d / mouthY, 0.8, 1.25);
+    const T = faceTemplate, mouthY = (T[13][1] + T[14][1]) / 2;
+    const near = groups.filter((h) => h.score >= 0.6 && h.kp && h.kp.length >= 4 &&
+      Math.hypot(h.cx - first.cx, h.cy - first.cy) < first.w * 0.6 && h.w < first.w * 1.6 && h.w > first.w / 1.6);
+    if (!near.includes(first)) near.push(first);
+    // 關鍵點可靠的（兩眼分得開）：兩眼、嘴加權平均
+    let W = 0, e1x = 0, e1y = 0, e2x = 0, e2y = 0, kx = 0, ky = 0;
+    for (const h of near) {
+      if (!eyeGap(h)) continue;
+      const k = h.kp, wt = h.score * h.votes, [a, b] = k[0][0] < k[1][0] ? [k[0], k[1]] : [k[1], k[0]];   // 裁切（已轉正）裡左邊那隻眼
+      W += wt; e1x += a[1] * wt; e1y += a[2] * wt; e2x += b[1] * wt; e2y += b[2] * wt; kx += k[3][1] * wt; ky += k[3][2] * wt;
+    }
+    let d, ex, mx, my, sy = 1;
+    if (W > 0) {
+      e1x /= W; e1y /= W; e2x /= W; e2y /= W; kx /= W; ky /= W;
+      d = Math.hypot(e2x - e1x, e2y - e1y);
+      ex = [(e2x - e1x) / d, (e2y - e1y) / d];
+      mx = (e1x + e2x) / 2; my = (e1y + e2y) / 2;
+      sy = clamp(((kx - mx) * -ex[1] + (ky - my) * ex[0]) / d / mouthY, 0.8, 1.25);
     } else {
-      // 兩眼的關鍵點擠在一起或分太開（戴面罩、暗光的臉會這樣）：改用臉框的角度和大小，眼睛在框中心往上 0.1 個臉寬
-      d = g.w * 0.42; ex = [Math.cos(g.a), Math.sin(g.a)];
-      mx = g.cx + ex[1] * g.w * 0.1; my = g.cy - ex[0] * g.w * 0.1;
+      // 每個角度的兩眼關鍵點都擠在一起：戴面罩的暗臉（相簿 3 第 11 張）。偵測器把面罩當成臉，框的中心落在面罩上，
+      // 真正的眼睛在框中心往上約 0.55 個框寬（實測 0.53）。臉當成正的，眼距取框寬的 0.48 倍
+      let cx = 0, cy = 0, w = 0;
+      for (const h of near) { const wt = h.score * h.votes; W += wt; cx += h.cx * wt; cy += h.cy * wt; w += h.w * wt; }
+      cx /= W; cy /= W; w /= W;
+      d = w * 0.48; ex = [1, 0]; mx = cx; my = cy - w * 0.55;
     }
     const ey = [-ex[1], ex[0]];
-    return T.map(([u, v]) => [(mx + (u * ex[0] + v * sy * ey[0]) * d) / iw, (my + (u * ex[1] + v * sy * ey[1]) * d) / iw]);
+    const lm = T.map(([u, v]) => [(mx + (u * ex[0] + v * sy * ey[0]) * d) / iw, (my + (u * ex[1] + v * sy * ey[1]) * d) / iw]);
+    // 點的位置跑到框外：整張臉平移到點的位置剛好在框邊上（點在瀏海、下巴時只挪最少，不把框拖離臉）
+    const [x0, y0, x1, y1] = boxOf(lm), x = px / iw, y = py / iw, m = 0;
+    const dx = x < x0 + m ? x - x0 - m : x > x1 - m ? x - x1 + m : 0;
+    const dy = y < y0 + m ? y - y0 - m : y > y1 - m ? y - y1 + m : 0;
+    return dx || dy ? lm.map(([u, v]) => [u + dx, v + dy]) : lm;
   }
 
   /** 整張圖找臉。偵測模型的輸入只有 128px，團照裡的臉太小會漏，所以切成大中小三種格子各找一次，再合併。 */
@@ -2191,7 +2211,9 @@
     const painted = () => new Promise((ok) => requestAnimationFrame(() => setTimeout(ok, 30)));
     async function addAt(x, y) {
       if (S.finding) return;
-      const existing = S.faces.find((f) => inBox(f.box, x, y));
+      // 點在已經有的臉框裡（和平常點臉選取一樣，框外放寬一點）：不再找，直接選那張臉
+      const existing = S.faces.filter((f) => { const b = f.box, w = b[2] - b[0], h = b[3] - b[1]; return inBox([b[0] - w * 0.12, b[1] - h * 0.25, b[2] + w * 0.12, b[3] + h * 0.1], x, y); })
+        .sort((a, b) => (a.box[2] - a.box[0]) - (b.box[2] - b.box[0]))[0];
       if (existing) { select(existing.id, true); return; }
       S.finding = true; S.miss = false; setStatus(t("找臉中…")); refresh();
       let lm = null;
@@ -2199,7 +2221,9 @@
       catch (err) { console.error("findAt", err); }
       S.finding = false; setStatus("");
       if (lm) {
-        const box = boxOf(lm), dup = S.faces.find((f) => iou(f.box, box) > 0.4);
+        // 找到的臉和已經有的臉重疊（框重疊夠多，或新框的中心落在舊框裡）：同一張臉，選它不新增
+        const box = boxOf(lm), c = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
+        const dup = S.faces.find((f) => iou(f.box, box) > 0.3 || inBox(f.box, c[0], c[1]));
         if (dup) { select(dup.id, true); return; }
         const face = { id: newId(), lm, box, ...blank(), saved: null, by: "" };
         S.faces.push(face);
