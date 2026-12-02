@@ -791,7 +791,7 @@
 
   /** 把圖的一塊正方形畫到畫布上（超出圖的部分留黑），回傳那塊的像素（ImageData）。
    * 不直接把畫布交給模型：同一個畫布連續重畫後馬上交給 MediaPipe，保險起見先讀成像素，確定模型拿到的是這次畫的內容
-   * （查 Safari 誤抓時加的；實測 Safari 送進模型的裁切是對的，誤抓的原因不是這個，見 isFace）。 */
+   * （查 Safari 誤抓時加的；實測 Safari 送進模型的裁切是對的，誤抓的原因不是這個，見 findAt）。 */
   const scratch = document.createElement("canvas");
   const scratchCtx = () => scratch.getContext("2d", { willReadFrequently: true });
   const pixels = (size) => scratchCtx().getImageData(0, 0, size, size);
@@ -820,8 +820,8 @@
   }
 
   /** 在 (cx, cy) 附近 side 大小的範圍找特徵點（px）；a 是先把這塊轉幾度再找（歪頭、低頭、躺姿）。回傳等比座標的 478 個點，找不到是 null */
-  function landmarksAt(img, landmarker, cx, cy, side, a = 0) {
-    const x = cx - side / 2, y = cy - side / 2, size = Math.round(clamp(side, 192, 512));
+  function landmarksAt(img, landmarker, cx, cy, side, a = 0, maxSize = 512) {
+    const x = cx - side / 2, y = cy - side / 2, size = Math.round(clamp(side, 192, maxSize));
     const res = landmarker.detect(a ? cropTurned(img, cx, cy, side, size, a) : cropTo(img, x, y, side, size));
     const cos = Math.cos(a), sin = Math.sin(a);
     let best = null, bestD = Infinity;
@@ -836,56 +836,68 @@
     return best && bestD < side * 0.35 ? best : null;
   }
 
-  /** 使用者點 (x, y)（等比座標）的地方找臉。先照原方向由小到大找；找不到再把那一塊轉 ±30°、±60°、±90° 找（低頭、歪頭、躺姿）。
-   * 點在瀏海、額頭、下巴也算（臉框往外放寬），因為側臉低頭時臉框常常比使用者以為的小。 */
-  function findAt(img, vision, x, y) {
-    const iw = img.naturalWidth, short = Math.min(iw, img.naturalHeight);
-    const near = (lm) => { const b = boxOf(lm), w = b[2] - b[0], h = b[3] - b[1]; return inBox([b[0] - w * 0.4, b[1] - h * 0.5, b[2] + w * 0.4, b[3] + h * 0.3], x, y); };
-    const sizes = [0.07, 0.1, 0.15, 0.2, 0.4, 0.8];
-    // 很小的臉（側臉低頭、遠景）模型只在特定幾種裁切下認得：差幾個像素就整個抓不到，或只抓到半張臉（框到鼻子為止），
-    // 或在旁邊的牆、頭髮上看出一張假臉。所以不要抓到第一個就收：原方向先把每種大小、
-    // 裁切中心往上挪 0/7/14/21%（低頭的臉，使用者點的「臉中間」常在鼻子下面）都跑完，
-    // 再挑「框的中心離點的位置最近（用框的大小算比例）」的那張；真的臉通常正好在手指下，假臉、半張臉會偏一邊
-    const offset = (lm) => { const b = boxOf(lm), s = Math.max(b[2] - b[0], b[3] - b[1]); return Math.hypot((b[0] + b[2]) / 2 - x, (b[1] + b[3]) / 2 - y) / s; };
-    const found = [];
-    for (const f of sizes) {
-      const side = short * f;
-      for (const up of [0, 0.07, 0.14, 0.21]) {
-        const lm = landmarksAt(img, vision.loose, x * iw, y * iw - side * up, side, 0);
-        if (lm && near(lm)) found.push({ lm, d: offset(lm) });
+  /** 偵測器在點的附近找臉框：各種大小、各種偏移的裁切都看一次，同一張臉被幾個裁切看到算「票數」。
+   * 回傳合併後的臉框 [{cx, cy, w, a, score, votes}]（px，a 是弧度），只留點的位置落在框附近的。 */
+  function boxesAt(img, vision, px, py, angles) {
+    const short = Math.min(img.naturalWidth, img.naturalHeight), hits = [];
+    for (const deg of angles) {
+      const a = deg * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a);
+      for (const f of [0.06, 0.09, 0.13, 0.18, 0.25, 0.35, 0.5, 0.7]) {
+        const side = short * f, size = 192;
+        for (const [ox, oy] of [[0, 0], [0, -0.2], [0, 0.2], [-0.2, 0], [0.2, 0], [0, -0.35]]) {
+          const cx = px + (ox * cos - oy * sin) * side, cy = py + (ox * sin + oy * cos) * side;
+          const crop = a ? cropTurned(img, cx, cy, side, size, a) : cropTo(img, cx - side / 2, cy - side / 2, side, size);
+          for (const det of vision.detector.detect(crop).detections || []) {
+            const r = det.boundingBox; if (!r) continue;
+            const u = (r.originX + r.width / 2) / size - 0.5, v = (r.originY + r.height / 2) / size - 0.5;
+            const w = r.width / size * side, h = r.height / size * side;
+            // 點的位置換到臉的座標（轉正）：左右放寬 0.4 個臉寬，上面 0.5、下面 0.3 個臉高
+            const bx = cx + (u * cos - v * sin) * side, by = cy + (u * sin + v * cos) * side;
+            const tu = (px - bx) * cos + (py - by) * sin, tv = -(px - bx) * sin + (py - by) * cos;
+            if (Math.abs(tu) > w * 0.9 || tv < -h * 1.0 || tv > h * 0.8) continue;
+            hits.push({ cx: bx, cy: by, w: Math.max(w, h), a, score: (det.categories[0] || {}).score || 0 });
+          }
+        }
       }
     }
-    found.sort((p, q) => p.d - q.d);
-    for (const c of found) if (isFace(img, vision, c.lm, 0)) return c.lm;
-    for (const a of [30, -30, 60, -60, 90, -90]) {
-      for (const f of sizes.slice(0, 4)) {
-        const lm = landmarksAt(img, vision.loose, x * iw, y * iw, short * f, a * Math.PI / 180);
-        if (lm && near(lm) && isFace(img, vision, lm, a * Math.PI / 180)) return lm;
+    const groups = [];
+    for (const h of hits.sort((p, q) => q.score - p.score)) {
+      const g = groups.find((g) => g.a === h.a && Math.hypot(g.cx - h.cx, g.cy - h.cy) < g.w * 0.5 && h.w < g.w * 1.6 && h.w > g.w / 1.6);
+      if (g) g.votes++; else groups.push({ ...h, votes: 1 });
+    }
+    return groups;
+  }
+
+  /** 使用者點 (x, y)（等比座標）的地方找臉，回傳等比座標的 478 個特徵點，找不到是 null。
+   * 先讓偵測器在點的附近、七個角度（0、±30°、±60°、±90°：歪頭、低頭、躺姿）各種大小和偏移的裁切找臉框，
+   * 再對「分數夠高、而且很多裁切都看到」的臉框跑特徵點模型。點在瀏海、額頭、下巴也算。
+   * 以前直接用寬鬆的特徵點模型在點的位置找：它一定會輸出一張臉，白花也會被看成臉；
+   * 又很挑落點，相簿 1 第 16 張那種小側臉只有點在額頭才抓得到，點臉的正中間反而找不到（Chrome、Safari 都一樣）。 */
+  function findAt(img, vision, x, y) {
+    const iw = img.naturalWidth, px = x * iw, py = y * iw;
+    const groups = boxesAt(img, vision, px, py, [0, 30, -30, 60, -60, 90, -90]);
+    for (const g of groups) {
+      if (g.score < FACE_MIN || g.score * g.votes < FACE_SURE) continue;
+      // 臉被手臂遮掉一半時，特徵點模型不管怎麼裁都給不出點（試過 4.5 倍、不轉角度、往上偏都一樣），只試這三種
+      for (const k of [2.2, 3, 1.6]) {
+        // 裁切最多縮成 256px：iOS Safari 上相簿 1 第 16 張用 512px 抓不到、256px 抓得到
+        const lm = landmarksAt(img, vision.loose, g.cx, g.cy, g.w * k, g.a, 256);
+        if (!lm) continue;
+        // 特徵點的臉要和偵測器的臉框對得上（中心差不到 0.6 個臉寬），不然是框到旁邊的東西
+        const b = boxOf(lm);
+        if (Math.hypot((b[0] + b[2]) / 2 * iw - g.cx, (b[1] + b[3]) / 2 * iw - g.cy) > g.w * 0.6) continue;
+        return lm;
       }
     }
     return null;
   }
-
-  /** 誤抓防線（白花、衣服圖案被寬鬆的特徵點模型看成臉；Chrome 和 Safari 都會）。
-   * 特徵點模型一定會輸出一張臉的形狀，看不出是不是真的臉，所以改問另一個模型（BlazeFace 偵測器，有信心分數）：
-   * 把那張臉擺到正中間（轉過角度的也轉正），留 1.4／1.8／2.6 倍的邊各看一次，有一次在正中間看到臉、分數 0.7 以上才算。
-   * 實測（相簿 4 第 6 張、相簿 1 第 16 張、相簿 4 第 18 張）：真的臉最高分 0.72～0.87；白花 0.65～0.67。
-   * 門檻離白花不遠，遇到新的誤抓或抓不到要回來看這裡。
-   * （不用嚴格的特徵點模型複查：很小的側臉它怎麼框都認不出來，而且白花它在 Safari 也認成臉。） */
-  function isFace(img, vision, lm, a) {
-    const iw = img.naturalWidth, b = boxOf(lm), s = Math.max(b[2] - b[0], b[3] - b[1]) * iw;
-    const cx = (b[0] + b[2]) / 2 * iw, cy = (b[1] + b[3]) / 2 * iw;
-    for (const k of [1.4, 1.8, 2.6]) {
-      const side = s * k, size = Math.round(clamp(side, 128, 256));
-      const px = a ? cropTurned(img, cx, cy, side, size, a) : cropTo(img, cx - side / 2, cy - side / 2, side, size);
-      for (const det of vision.detector.detect(px).detections || []) {
-        const r = det.boundingBox;
-        if (!r || ((det.categories[0] || {}).score || 0) < 0.7) continue;
-        if (Math.hypot(r.originX + r.width / 2 - size / 2, r.originY + r.height / 2 - size / 2) / size < 0.2) return true;
-      }
-    }
-    return false;
-  }
+  /** 手動加臉的門檻。只看偵測器分數不夠：白花最高到 0.71，真的臉最低 0.77，差太少。
+   * 所以再看票數（每個角度 48 個裁切裡有幾個看到同一張臉）：真的臉換大小、換位置都看得到，白花只有少數裁切會看錯。
+   * 把握度 = 分數 × 票數，要 10.5 以上，而且分數本身要 0.7 以上。
+   * 實測（Chrome 和 iOS Safari，相簿 1 第 16 張、相簿 4 第 6 張、第 18 張）：
+   *   真的臉最好的臉框把握度 12.8～31（最低是 Chrome 點相簿 4 第 6 張眼睛：0.80×16）；
+   *   白花（相簿 4 第 6 張兩朵）最高 8.5（Chrome 0.71×12），Safari 最高 7.6。門檻上下各留約兩成。 */
+  const FACE_MIN = 0.7, FACE_SURE = 10.5;
 
   /** 整張圖找臉。偵測模型的輸入只有 128px，團照裡的臉太小會漏，所以切成大中小三種格子各找一次，再合併。 */
   async function detectFaces(img, vision, onProgress, alive) {
