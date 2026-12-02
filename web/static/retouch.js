@@ -1294,7 +1294,7 @@
       alive: true, img: null, asp: 1, renderer: null, view: { s: 1, x: 0, y: 0 }, fitScale: 1,
       faces: [],            // {id, lm, box, params, prims, bprims, shapes, layers, saved, by}；saved 是伺服器上的那一份（沒修過是 null）。bprims 是身體的元件（存檔時叫 body）
       source: null, painted: new Map(),      // 預覽圖的畫布（原圖的像素）；每張臉調色算好的結果
-      sel: null, adding: false, original: false, busy: false, vision: null,
+      sel: null, adding: false, finding: false, miss: false, original: false, busy: false, vision: null,
       pending: 0,           // 還在分析身體皮膚的臉有幾張（算完才能存）
       undo: [], redo: [],   // 上一步、下一步
       tab: 1, showLog: false,      // 面板現在在哪個分頁（0 是一鍵美顏）；是不是在看紀錄
@@ -1710,9 +1710,9 @@
         b.onclick = () => select(face.id, true);
         faceBar.append(b);
       }
-      const add = el("button", "rt-chip rt-add" + (S.adding ? " on" : ""), S.adding ? t("點照片上的臉…") : t("＋ 手動加臉"));
-      add.disabled = !S.vision || locked;
-      add.onclick = () => { S.adding = !S.adding; refresh(); };
+      const add = el("button", "rt-chip rt-add" + (S.adding ? " on" : ""), S.finding ? t("找臉中…") : S.adding ? t("點照片上的臉…") : t("＋ 手動加臉"));
+      add.disabled = !S.vision || locked || S.finding;
+      add.onclick = () => { S.adding = !S.adding; S.miss = false; refresh(); };
       faceBar.append(add);
       // 照片上的框
       overlay.textContent = "";
@@ -1734,6 +1734,8 @@
       pane.hidden = S.showLog || !f;
       hint.textContent = S.showLog ? ""
         : locked ? t("正在看舊的版本，不能調整")
+        // 手動加臉找不到：一直留在面板上，直到下一次點或離開加臉（狀態列的提示 4 秒就消失，使用者常常錯過）
+        : S.adding && S.miss && !f ? t("這裡找不到臉。點在臉的正中間再試；臉被頭髮、手或道具遮住太多時抓不到")
         : !S.faces.length ? (S.vision ? t("找不到臉。按「＋ 手動加臉」，再點照片上的臉") : "")
         : !f ? t("點照片上的臉，或上面的按鈕，選一張來調")
         : !f.lm ? t("這張臉抓不到特徵點，只能全部歸零")
@@ -2053,10 +2055,17 @@
       if (hit) select(hit.id, hit.id !== S.sel);
       else if (S.sel) { S.sel = null; refresh(); }
     }
-    function addAt(x, y) {
+    // 找臉是同步的重運算（Safari 上要幾秒），先把「找臉中…」畫出來再算，算的時候別的點擊不收
+    const painted = () => new Promise((ok) => requestAnimationFrame(() => setTimeout(ok, 30)));
+    async function addAt(x, y) {
+      if (S.finding) return;
       const existing = S.faces.find((f) => inBox(f.box, x, y));
       if (existing) { select(existing.id, true); return; }
-      const lm = findAt(S.img, S.vision, x, y);
+      S.finding = true; S.miss = false; setStatus(t("找臉中…")); refresh();
+      let lm = null;
+      try { await painted(); lm = findAt(S.img, S.vision, x, y); }
+      catch (err) { console.error("findAt", err); }
+      S.finding = false; setStatus("");
       if (lm) {
         const box = boxOf(lm), dup = S.faces.find((f) => iou(f.box, box) > 0.4);
         if (dup) { select(dup.id, true); return; }
@@ -2065,6 +2074,7 @@
         select(face.id, true);
         return;
       }
+      S.miss = true; refresh();
       toast(t("這裡找不到臉。點在臉的正中間再試；臉被頭髮、手或道具遮住太多時抓不到"));
     }
 
