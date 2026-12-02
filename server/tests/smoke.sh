@@ -613,7 +613,7 @@ x0, y0, x1, y1 = ImageChops.difference(a, b).point(lambda v: 255 if v > 24 else 
 print(470 <= x0 <= 500 and 300 <= y0 <= 340 and 700 <= x1 <= 730 and 620 <= y1 <= 660)")" "True" "render with body prims: only the body area moves"
 chk "$(rtc '{"author":"x","faces":{"facecccc":{"box":[0.45,0.1,0.55,0.25],"body":[["c",0.5,0.3,0.5,0.5,0.1,-0.9,0.04,0.04]]}}}')" 400 "body prim out of range → 400"
 rt "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
-echo "— 修容的特徵點：跟著存檔帶上來、讀紀錄時回來、格式不對的略過、只留現在有修的臉"
+echo "— 修容的特徵點：跟著存檔帶上來、讀紀錄時回來、存檔帶的格式不對就略過、補的格式不對回 400、只留現在有修的臉"
 # 這一段的寫入算在另一個來源 IP 上：整份測試的修容寫入已經接近每分鐘的上限
 rtl() { curl -s -H 'X-Forwarded-For: 10.7.7.7' -H 'Content-Type: application/json' -d "$1" ${2:-$RU}; }
 rtlc() { curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 10.7.7.7' -H 'Content-Type: application/json' -d "$1" ${2:-$RU}; }
@@ -629,7 +629,19 @@ C9=$(rtl "{\"parent\":\"$C8\",\"author\":\"阿明\",\"faces\":{\"facebbbb\":$FB2
 chk "$(curl -s $RU | j 'sorted(d["landmarks"])')" "['faceaaaa']" "a face saved without landmarks has none yet"
 chk "$(rtl "{\"landmarks\":{\"facebbbb\":$LM2}}" $RU/landmarks | j '(d["added"], d["known"])')" "(1, ['faceaaaa', 'facebbbb'])" "backfill adds the missing one"
 chk "$(curl -s $RU | j '(d["head"] == "'$C9'", len(d["commits"]) , d["landmarks"]["facebbbb"][:2])' | sed 's/, [0-9]*, /, N, /')" "(True, N, [0.7, 0.25])" "…without making a commit"
-chk "$(rtlc '{"landmarks":{"facebbbb":[1,2,3]}}' $RU/landmarks)" 200 "a malformed entry is skipped, not an error"
+# 補特徵點收到不合法的資料：400 並說明原因（合法但沒收才是 200 added:0）
+lmerr() { curl -s -H 'X-Forwarded-For: 10.7.7.7' -H "Accept-Language: ${2:-zh-TW}" -H 'Content-Type: application/json' -d "$1" $RU/landmarks | j 'd["detail"]'; }
+chk "$(rtlc '{"landmarks":{"facebbbb":[1,2,3]}}' $RU/landmarks)" 400 "a malformed backfill is a 400, not a silent added:0"
+chk "$(lmerr '{"landmarks":{"facebbbb":[1,2,3]}}')" "每張臉要有 478 個特徵點（956 個數字）" "…saying the point count is wrong"
+chk "$(lmerr '{"landmarks":{"facebbbb":[1,2,3]}}' en)" "Each face needs 478 landmarks (956 numbers)" "…localized (en)"
+chk "$(lmerr '{}' ja)" "特徴点データは「顔 ID → 座標」のオブジェクトにしてください" "missing landmarks → 400 (ja)"
+chk "$(lmerr '{"landmarks":[]}')" "特徵點資料要是「臉 id → 座標」的物件" "landmarks not an object → 400"
+chk "$(lmerr "{\"landmarks\":{\"BAD ID\":$LM2}}" en)" "Invalid face id: BAD ID" "bad face id → 400"
+chk "$(lmerr "{\"landmarks\":{\"facebbbb\":$(echo $LM2 | sed 's/0.7/"x"/')}}")" "特徵點座標要是數字" "non-number → 400"
+chk "$(lmerr "{\"landmarks\":{\"facebbbb\":$(echo $LM2 | sed 's/0.7/9/')}}")" "特徵點超出照片範圍" "outside the photo → 400"
+chk "$(lmerr "$($PY -c 'import json; print(json.dumps({"landmarks": {f"face{i:04d}": [1] for i in range(65)}}))')" en)" "Landmarks for up to 64 faces at a time" "too many faces → 400"
+chk "$(rtl "{\"landmarks\":{\"facenone\":$LM2}}" $RU/landmarks | j 'd["added"]')" 0 "valid but not taken (face not retouched) → 200 added:0"
+chk "$(rtlc "{\"parent\":\"$C9\",\"author\":\"阿明\",\"faces\":{\"facebbbb\":$FB2},\"landmarks\":{\"facebbbb\":[1,2,3]}}")" 200 "a save with malformed landmarks still saves (they are skipped there)"
 rtl "{\"commit\":null,\"author\":\"阿明\"}" $RU/restore >/dev/null
 chk "$(curl -s $RU | j 'd["landmarks"]')" "{}" "a face that is no longer retouched has none"
 chk "$(rtl "{\"commit\":\"$C8\",\"author\":\"阿明\"}" $RU/restore | j 'len(d["landmarks"].get("faceaaaa", []))')" 956 "restoring the face brings its landmarks back"

@@ -90,6 +90,12 @@ _MESSAGES = [
     ("存得太頻繁，等一下再試", "Saving too often. Try again in a moment.", "保存の頻度が高すぎます。少し待ってからお試しください"),
     ("資料太大", "The data is too large", "データが大きすぎます"),
     ("這張臉剛被別人改過", "Someone else just changed this face", "この顔はほかの人が変更したばかりです"),
+    ("特徵點資料要是「臉 id → 座標」的物件", "Landmarks must be an object of face id → points", "特徴点データは「顔 ID → 座標」のオブジェクトにしてください"),
+    ("一次最多 {} 張臉的特徵點", "Landmarks for up to {} faces at a time", "特徴点は一度に {} 人分までです"),
+    ("臉的 id 格式不對：{}", "Invalid face id: {}", "顔 ID の形式が正しくありません：{}"),
+    ("每張臉要有 {} 個特徵點（{} 個數字）", "Each face needs {} landmarks ({} numbers)", "各顔に {} 個の特徴点（{} 個の数値）が必要です"),
+    ("特徵點座標要是數字", "Landmark coordinates must be numbers", "特徴点の座標は数値にしてください"),
+    ("特徵點超出照片範圍", "Landmarks are outside the photo", "特徴点が写真の範囲外です"),
     ("修容輸出失敗", "Couldn't render the retouched photo", "レタッチした写真を出力できませんでした"),
     ("臉部模型下載失敗，伺服器要能連外網", "Couldn't download the face model. The server needs internet access.", "顔モデルをダウンロードできませんでした。サーバーがインターネットに接続できる必要があります"),
 ]

@@ -2016,6 +2016,24 @@ def retouch_landmarks_clean(raw, aspect: float) -> dict:
     return out
 
 
+def retouch_landmarks_check(raw, aspect: float) -> dict:
+    """補特徵點端點用：格式不對就 400 並說明哪裡不對（存檔帶的特徵點仍用上面那個寬鬆的，不因為它讓存檔失敗）。"""
+    if not isinstance(raw, dict) or not raw:
+        raise HTTPException(400, "特徵點資料要是「臉 id → 座標」的物件")
+    if len(raw) > retouch.MAX_FACES:
+        raise HTTPException(400, f"一次最多 {retouch.MAX_FACES} 張臉的特徵點")
+    for fid, pts in raw.items():
+        if not retouch.FACE_ID_RE.match(fid):
+            raise HTTPException(400, f"臉的 id 格式不對：{fid[:40]}")
+        if not isinstance(pts, list) or len(pts) != RETOUCH_LANDMARKS * 2:
+            raise HTTPException(400, f"每張臉要有 {RETOUCH_LANDMARKS} 個特徵點（{RETOUCH_LANDMARKS * 2} 個數字）")
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in pts):
+            raise HTTPException(400, "特徵點座標要是數字")
+        if not all(-1 <= pts[i] <= 2 and -1 <= pts[i + 1] <= aspect + 1 for i in range(0, len(pts), 2)):
+            raise HTTPException(400, "特徵點超出照片範圍")
+    return retouch_landmarks_clean(raw, aspect)
+
+
 def retouch_landmarks_put(con, album_id: int, photo_id: str, landmarks: dict, state: dict, only_missing: bool = False) -> int:
     """記下這幾張臉的特徵點，回傳記了幾張。only_missing：已經有的不蓋（補舊資料用，存檔的人那一份才算數）。"""
     now, n = time.time(), 0
@@ -2211,8 +2229,9 @@ def _retouch_landmarks(key: str, photo_id: str, body: dict):
         a, r = retouch_photo(con, key, photo_id)
         if not r["width"] or not r["height"]:
             raise HTTPException(400, "修容資料格式錯誤")
+        landmarks = retouch_landmarks_check(body.get("landmarks"), r["height"] / r["width"])
         _, state = retouch_head(con, a["id"], photo_id)
-        added = retouch_landmarks_put(con, a["id"], photo_id, retouch_landmarks_clean(body.get("landmarks"), r["height"] / r["width"]), state, only_missing=True)
+        added = retouch_landmarks_put(con, a["id"], photo_id, landmarks, state, only_missing=True)
         rows = con.execute("SELECT face_id FROM retouch_landmarks WHERE album_id=? AND photo_id=?", (a["id"], photo_id)).fetchall()
     return 200, {"added": added, "known": sorted(x["face_id"] for x in rows if x["face_id"] in state)}
 
