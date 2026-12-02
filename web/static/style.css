@@ -177,7 +177,8 @@ body.rt-open { overflow: hidden; }
   .rt-facebar::-webkit-scrollbar { display: none; }
   .rt-slider input { height: 34px; }
   .rt-zero { width: 28px; height: 28px; }
-  .rt-status { max-width: calc(100% - 150px); }
+  /* 手機太窄，提示框擺在「看全圖」旁邊會蓋到它（英文、日文按鈕更寬）：改放到按鈕上方 */
+  .rt-status { max-width: calc(100% - 24px); bottom: 56px; }
   .lb-bar { gap: 10px; padding: 0 12px; }
   .lb-bar #lb-info { display: none; }
 }
