@@ -789,35 +789,39 @@
   const inBox = (b, x, y) => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3];
   const tick = () => new Promise((r) => setTimeout(r, 0));
 
-  /** 把圖的一塊正方形畫到畫布上（超出圖的部分留黑），回傳畫布 */
+  /** 把圖的一塊正方形畫到畫布上（超出圖的部分留黑），回傳那塊的像素（ImageData）。
+   * 不直接把畫布交給模型：同一個畫布連續重畫後馬上交給 MediaPipe，保險起見先讀成像素，確定模型拿到的是這次畫的內容
+   * （查 Safari 誤抓時加的；實測 Safari 送進模型的裁切是對的，誤抓的原因不是這個，見 findAt）。 */
   const scratch = document.createElement("canvas");
+  const scratchCtx = () => scratch.getContext("2d", { willReadFrequently: true });
+  const pixels = (size) => scratchCtx().getImageData(0, 0, size, size);
   function cropTo(img, x, y, side, size) {
     scratch.width = scratch.height = size;
-    const ctx = scratch.getContext("2d");
+    const ctx = scratchCtx();
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, size, size);
     const sx0 = Math.max(0, x), sy0 = Math.max(0, y), sx1 = Math.min(img.naturalWidth, x + side), sy1 = Math.min(img.naturalHeight, y + side);
     if (sx1 > sx0 && sy1 > sy0) {
       const k = size / side;
       ctx.drawImage(img, sx0, sy0, sx1 - sx0, sy1 - sy0, (sx0 - x) * k, (sy0 - y) * k, (sx1 - sx0) * k, (sy1 - sy0) * k);
     }
-    return scratch;
+    return pixels(size);
   }
 
-  /** 以 (cx, cy) 為中心、轉 a 弧度切一塊正方形（轉正給模型看），回傳畫布 */
+  /** 以 (cx, cy) 為中心、轉 a 弧度切一塊正方形（轉正給模型看），回傳像素 */
   function cropTurned(img, cx, cy, side, size, a) {
     scratch.width = scratch.height = size;
-    const ctx = scratch.getContext("2d");
+    const ctx = scratchCtx();
     ctx.fillStyle = "#000"; ctx.fillRect(0, 0, size, size);
     ctx.save();
     ctx.translate(size / 2, size / 2); ctx.rotate(-a); ctx.scale(size / side, size / side); ctx.translate(-cx, -cy);
     ctx.drawImage(img, 0, 0);
     ctx.restore();
-    return scratch;
+    return pixels(size);
   }
 
   /** 在 (cx, cy) 附近 side 大小的範圍找特徵點（px）；a 是先把這塊轉幾度再找（歪頭、低頭、躺姿）。回傳等比座標的 478 個點，找不到是 null */
-  function landmarksAt(img, landmarker, cx, cy, side, a = 0) {
-    const x = cx - side / 2, y = cy - side / 2, size = Math.round(clamp(side, 192, 512));
+  function landmarksAt(img, landmarker, cx, cy, side, a = 0, maxSize = 512) {
+    const x = cx - side / 2, y = cy - side / 2, size = Math.round(clamp(side, 192, maxSize));
     const res = landmarker.detect(a ? cropTurned(img, cx, cy, side, size, a) : cropTo(img, x, y, side, size));
     const cos = Math.cos(a), sin = Math.sin(a);
     let best = null, bestD = Infinity;
@@ -832,38 +836,163 @@
     return best && bestD < side * 0.35 ? best : null;
   }
 
-  /** 使用者點 (x, y)（等比座標）的地方找臉。先照原方向由小到大找；找不到再把那一塊轉 ±30°、±60°、±90° 找（低頭、歪頭、躺姿）。
-   * 點在瀏海、額頭、下巴也算（臉框往外放寬），因為側臉低頭時臉框常常比使用者以為的小。 */
+  /** 偵測器在點的附近找臉框：各種大小、各種偏移的裁切都看一次，同一張臉被幾個裁切看到算「票數」。
+   * 一次只看一個角度 deg。回傳合併後的臉框 [{cx, cy, w, a, score, votes, kp}]（px，a 是弧度），只留點的位置落在框附近的。
+   * kp 是偵測器的 6 個關鍵點（右眼、左眼、鼻尖、嘴、兩耳），每個是 [裁切裡的左右位置, x, y]（x、y 是 px）。 */
+  function boxesAt(img, vision, px, py, deg) {
+    const short = Math.min(img.naturalWidth, img.naturalHeight), hits = [];
+    {
+      const a = deg * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a);
+      for (const f of [0.06, 0.09, 0.13, 0.18, 0.25, 0.35, 0.5, 0.7]) {
+        const side = short * f, size = 192;
+        for (const [ox, oy] of [[0, 0], [0, -0.2], [0, 0.2], [-0.2, 0], [0.2, 0], [0, -0.35]]) {
+          const cx = px + (ox * cos - oy * sin) * side, cy = py + (ox * sin + oy * cos) * side;
+          const crop = a ? cropTurned(img, cx, cy, side, size, a) : cropTo(img, cx - side / 2, cy - side / 2, side, size);
+          for (const det of vision.detector.detect(crop).detections || []) {
+            const r = det.boundingBox; if (!r) continue;
+            const u = (r.originX + r.width / 2) / size - 0.5, v = (r.originY + r.height / 2) / size - 0.5;
+            const w = r.width / size * side, h = r.height / size * side;
+            // 點的位置換到臉的座標（轉正）：左右放寬 0.4 個臉寬，上面 0.5、下面 0.3 個臉高
+            const bx = cx + (u * cos - v * sin) * side, by = cy + (u * sin + v * cos) * side;
+            const tu = (px - bx) * cos + (py - by) * sin, tv = -(px - bx) * sin + (py - by) * cos;
+            if (Math.abs(tu) > w * 0.9 || tv < -h * 1.0 || tv > h * 0.8) continue;
+            const kp = (det.keypoints || []).map((k) => {
+              const s = k.x > 1.5 || k.y > 1.5 ? 1 / size : 1, ku = k.x * s - 0.5, kv = k.y * s - 0.5;
+              return [ku, cx + (ku * cos - kv * sin) * side, cy + (ku * sin + kv * cos) * side];
+            });
+            hits.push({ cx: bx, cy: by, w: Math.max(w, h), a, score: (det.categories[0] || {}).score || 0, kp });
+          }
+        }
+      }
+    }
+    const groups = [];
+    for (const h of hits.sort((p, q) => q.score - p.score)) {
+      const g = groups.find((g) => Math.hypot(g.cx - h.cx, g.cy - h.cy) < g.w * 0.5 && h.w < g.w * 1.6 && h.w > g.w / 1.6);
+      if (g) g.votes++; else groups.push({ ...h, votes: 1 });
+    }
+    return groups;
+  }
+
+  /** 使用者點 (x, y)（等比座標）的地方找臉，回傳等比座標的 478 個特徵點，找不到是 null。
+   * 先讓偵測器在點的附近、七個角度（0、±30°、±60°、±90°：歪頭、低頭、躺姿）各種大小和偏移的裁切找臉框，
+   * 再對「分數夠高、而且很多裁切都看到」的臉框跑特徵點模型。點在瀏海、額頭、下巴也算。
+   * 以前直接用寬鬆的特徵點模型在點的位置找：它一定會輸出一張臉，白花也會被看成臉；
+   * 又很挑落點，相簿 1 第 16 張那種小側臉只有點在額頭才抓得到，點臉的正中間反而找不到（Chrome、Safari 都一樣）。 */
   function findAt(img, vision, x, y) {
-    const iw = img.naturalWidth, short = Math.min(iw, img.naturalHeight);
-    const near = (lm) => { const b = boxOf(lm), w = b[2] - b[0], h = b[3] - b[1]; return inBox([b[0] - w * 0.4, b[1] - h * 0.5, b[2] + w * 0.4, b[3] + h * 0.3], x, y); };
-    const sizes = [0.07, 0.1, 0.15, 0.2, 0.4, 0.8];
-    // 很小的臉（側臉低頭、遠景）模型只在特定幾種裁切下認得：差幾個像素就整個抓不到，或只抓到半張臉（框到鼻子為止），
-    // 或在旁邊的牆、頭髮上看出一張假臉。所以不要抓到第一個就收：原方向先把每種大小、
-    // 裁切中心往上挪 0/7/14/21%（低頭的臉，使用者點的「臉中間」常在鼻子下面）都跑完，
-    // 再挑「框的中心離點的位置最近（用框的大小算比例）」的那張；真的臉通常正好在手指下，假臉、半張臉會偏一邊
-    const offset = (lm) => { const b = boxOf(lm), s = Math.max(b[2] - b[0], b[3] - b[1]); return Math.hypot((b[0] + b[2]) / 2 - x, (b[1] + b[3]) / 2 - y) / s; };
-    let best = null, bestD = Infinity;
-    for (const f of sizes) {
-      const side = short * f;
-      for (const up of [0, 0.07, 0.14, 0.21]) {
-        const lm = landmarksAt(img, vision.loose, x * iw, y * iw - side * up, side, 0);
-        if (!lm || !near(lm)) continue;
-        const d = offset(lm);
-        if (d < bestD) { best = lm; bestD = d; }
+    const iw = img.naturalWidth, px = x * iw, py = y * iw, groups = [];
+    const tried = new Set();
+    let first = null;
+    // 一個角度一個角度看，找到特徵點就停：正面的臉通常第一個角度（0°）就夠，Safari 上不用把 7 個角度都跑完
+    for (const deg of [0, 30, -30, 60, -60, 90, -90]) {
+      groups.push(...boxesAt(img, vision, px, py, deg));
+      for (const g of sureFaces(groups)) {
+        if (tried.has(g)) continue;
+        tried.add(g);
+        first = first || g;
+        // 臉被手臂遮掉一半時，特徵點模型不管怎麼裁都給不出點（試過 4.5 倍、不轉角度、往上偏都一樣），只試這三種
+        for (const k of [2.2, 3, 1.6]) {
+          // 裁切最多縮成 256px：iOS Safari 上相簿 1 第 16 張用 512px 抓不到、256px 抓得到
+          const lm = landmarksAt(img, vision.loose, g.cx, g.cy, g.w * k, g.a, 256);
+          if (!lm) continue;
+          // 特徵點的臉要和偵測器的臉框對得上（中心差不到 0.6 個臉寬），不然是框到旁邊的東西
+          const b = boxOf(lm);
+          if (Math.hypot((b[0] + b[2]) / 2 * iw - g.cx, (b[1] + b[3]) / 2 * iw - g.cy) > g.w * 0.6) continue;
+          // 兩眼的距離要和偵測器的關鍵點對得上：相簿 4 第 6 張被遮住的臉，特徵點模型轉某些角度會整張臉只套在一隻眼睛上。
+          // 不能用臉框大小比：極小臉（相簿 1 第 16 張、相簿 3 第 19 張）的特徵點臉本來就只有臉框的 0.4～0.5 倍
+          const ke = eyeGap(g), le = Math.hypot(lm[33][0] - lm[263][0], lm[33][1] - lm[263][1]) * iw;
+          if (ke && le < ke * 0.6) continue;
+          return lm;
+        }
       }
     }
-    if (best) return best;
-    for (const a of [30, -30, 60, -60, 90, -90]) {
-      for (const f of sizes.slice(0, 4)) {
-        const lm = landmarksAt(img, vision.loose, x * iw, y * iw, short * f, a * Math.PI / 180);
-        if (lm && near(lm)) return lm;
+    // 7 個角度都給不出特徵點（相簿 4 第 6 張被手臂遮住下半臉）：用偵測器的關鍵點把平均臉型擺上去，讓修容還是能用
+    return first ? fromKeypoints(first, groups, iw, px, py) : null;
+  }
+
+  /** 哪些臉框夠確定是臉，最確定的排前面。兩種情況算：
+   * 1. 單一角度：分數 ≥ FACE_MIN，而且把握度（分數 × 票數，票數是這個角度 48 個裁切裡有幾個看到同一張臉）≥ FACE_SURE。
+   * 2. 跨角度：分數 ≥ FACE_MIN_ALL，而且各角度在同一個位置的最好把握度加起來 ≥ FACE_ALL。
+   *    戴面罩的暗臉（相簿 3 第 11 張）每個角度都只有 6～9，單一角度過不了，但 5～6 個角度都看得到它。 */
+  function sureFaces(groups) {
+    const out = [];
+    for (const g of groups) {
+      if (g.score < FACE_MIN_ALL) continue;
+      const per = new Map();
+      for (const h of groups) {
+        if (Math.hypot(h.cx - g.cx, h.cy - g.cy) < g.w * 0.5 && h.w < g.w * 1.6 && h.w > g.w / 1.6) per.set(h.a, Math.max(per.get(h.a) || 0, h.score * h.votes));
       }
+      let all = 0;
+      for (const s of per.values()) all += s;
+      if ((g.score >= FACE_MIN && g.score * g.votes >= FACE_SURE) || all >= FACE_ALL) out.push({ g, all });
     }
-    return null;
+    return out.sort((p, q) => q.all - p.all).map((o) => o.g);
+  }
+  /** 手動加臉的門檻。只看偵測器分數不夠：白花最高到 0.71，真的臉最低 0.77，差太少。
+   * 實測（Chrome，f8f699c 之後）：
+   *   單一角度：真的臉最好的把握度 12.8～31；白花最高 8.5（Chrome 0.71×12），Safari 最高 7.6。
+   *   跨角度：戴面罩的臉約 30（6 個角度），相簿 4 第 6 張點眼睛 57；白花最高約 16（4 個角度），燈、手、鐵鍊都在 5 以下。 */
+  const FACE_MIN = 0.7, FACE_SURE = 10.5, FACE_MIN_ALL = 0.65, FACE_ALL = 24;
+
+  /** 平均的正面臉（478 點），從測試照片裡 4 張正面的臉平均出來。
+   * 座標以兩眼中點為原點、右眼到左眼（畫面上左到右）是 x 軸、兩眼距離 = 200。 */
+  const FACE_TEMPLATE = "2,187,-4,133,-2,149,-19,68,-4,114,-4,88,-2,20,-134,1,-2,-38,-2,-66,-4,-160,2,194,3,201,3,206,3,223,3,232,3,244,3,255,3,270,-3,143,-21,142,-200,-77,-81,18,-99,20,-117,20,-142,9,-67,16,-111,-39,-89,-36,-131,-35,-144,-27,-156,23,-64,290,-141,-5,-206,8,-177,8,-96,108,-24,182,-21,200,-47,187,-62,192,-40,200,-55,200,-86,223,-19,133,-22,114,-167,-42,-57,59,-60,123,-62,111,-151,103,-21,89,-125,-64,-150,-57,-185,-109,-43,-46,-70,-26,-100,202,-172,188,-46,134,-32,140,-81,201,-77,202,-159,-69,-61,129,-90,-62,-93,-78,-114,-150,-173,-88,-103,-113,-178,-52,-190,-62,-23,191,-44,194,-58,196,-42,138,-79,202,-70,212,-74,203,-38,131,-51,203,-37,203,-18,205,-24,268,-22,252,-22,241,-21,230,-18,221,-51,214,-54,217,-59,222,-61,228,-81,175,-198,89,-2,147,-61,209,-66,211,-27,147,-55,139,-30,144,-76,69,-108,82,-64,119,-158,-134,-146,-105,-131,-79,-70,241,-49,-72,-57,-112,-65,-158,-132,16,-175,37,-58,11,-160,-17,-45,47,-50,118,-193,50,-163,52,-139,61,-104,58,-78,49,-60,41,-20,25,-189,92,-174,-19,-13,142,-56,79,-207,1,-45,32,-66,119,-151,-4,-51,104,-188,137,-59,5,-37,95,-136,241,-131,259,-201,92,-159,214,-199,-30,-66,308,-10,146,-72,93,-192,11,-115,7,-99,8,-73,215,-182,131,-32,334,-83,303,-104,285,-3,-112,6,339,-85,7,-72,6,-62,5,-186,-24,-74,-10,-90,-18,-106,-20,-121,-17,-131,-13,-207,-42,-125,5,-1,162,-63,166,-46,132,-28,162,-2,-9,-112,266,-89,286,-35,323,-153,229,-64,-1,-33,57,4,328,-60,321,-192,135,-36,218,-40,224,-43,233,-45,243,-50,257,-66,201,-70,199,-73,197,-93,187,-161,144,-32,35,-44,-10,-56,-8,-62,203,-157,189,-26,-8,-58,273,-3,65,-20,48,-3,44,-45,86,3,311,3,289,-29,286,-99,231,-82,133,-80,254,-125,130,-99,152,-137,160,-34,307,-56,95,-111,246,-87,269,-115,206,-174,164,-135,210,-179,176,-111,174,-44,68,-44,127,-55,130,-37,115,-58,-31,-89,-45,-116,-48,-139,-43,-154,-33,-162,2,-206,50,-146,32,-126,38,-102,38,-79,33,-62,28,-50,23,-202,44,-54,133,-33,76,-32,130,-22,139,-32,132,-49,139,-19,141,-16,144,-52,6,-41,12,-35,17,-137,-8,-151,-17,13,67,134,0,17,141,212,-86,82,18,99,19,118,18,143,7,67,15,111,-41,89,-37,132,-37,145,-29,160,18,76,288,142,-6,221,-1,184,2,99,104,27,181,26,199,52,185,69,190,46,198,62,198,96,221,12,133,14,114,171,-47,57,56,58,121,59,109,158,96,13,88,125,-67,152,-60,191,-117,41,-47,70,-27,110,199,204,179,43,133,30,139,91,199,86,199,162,-73,60,127,88,-64,91,-81,110,-155,176,-95,99,-117,182,-57,197,-70,27,191,49,192,66,194,40,136,89,199,78,210,84,200,33,130,59,201,44,202,25,204,31,267,30,251,29,240,27,229,24,221,58,212,62,215,66,221,70,226,86,172,228,79,70,207,74,208,24,146,55,138,27,143,78,65,111,77,64,117,159,-140,145,-111,131,-82,79,239,46,-73,51,-114,57,-161,134,14,182,31,58,12,163,-21,43,46,45,116,204,42,168,46,143,55,106,54,78,47,59,40,17,24,202,83,179,-24,7,142,55,77,230,-9,44,31,66,116,152,-5,47,102,220,128,58,6,31,93,158,235,158,254,222,82,183,206,210,-39,79,306,5,146,74,90,201,4,114,6,100,7,82,212,199,122,45,334,103,301,128,282,85,6,72,6,63,6,194,-30,74,-10,90,-18,106,-20,121,-18,131,-13,224,-52,126,4,65,164,43,131,27,161,131,262,106,283,45,323,183,222,64,-1,29,56,76,320,215,126,43,216,46,223,50,232,52,241,58,256,75,199,78,196,81,194,102,184,174,136,30,34,43,-10,55,-8,71,200,175,181,23,-9,68,271,15,47,43,84,37,285,112,228,85,130,92,251,131,125,105,148,148,153,43,306,54,93,126,242,102,266,128,201,193,155,151,204,204,167,120,169,42,66,38,126,51,128,31,114,58,-32,88,-47,116,-50,139,-46,155,-36,165,-2,224,40,149,28,129,34,103,35,79,31,62,27,49,22,230,34,52,132,28,74,25,129,17,138,26,132,48,137,13,140,12,144,51,6,40,12,33,17,137,-9,153,-19,-100,-7,-80,-7,-100,-25,-120,-7,-100,11,101,-7,121,-8,101,-25,81,-7,102,10";
+  let faceTemplate = null;
+  /** 偵測器關鍵點的兩眼距離（px）；兩眼擠在一起或分太開（不可靠）是 0 */
+  function eyeGap(g) {
+    const kp = g.kp;
+    if (!kp || kp.length < 2) return 0;
+    const d = Math.hypot(kp[1][1] - kp[0][1], kp[1][2] - kp[0][2]);
+    return d > g.w * 0.25 && d < g.w * 0.7 ? d : 0;
+  }
+  /** 用偵測器的關鍵點（兩眼、嘴）把平均臉型擺到臉 first 上，回傳等比座標的 478 點；關鍵點不夠是 null。
+   * 不只看 first 一個角度：同一個位置、各角度的臉框（groups 裡和 first 重疊的）用「分數 × 票數」加權平均。
+   * 只看一個角度時框會被那個角度的誤差帶偏（相簿 3 第 19 張偏上包到頭髮；相簿 4 第 6 張在 app 裡偏左）。
+   * 兩眼決定位置、大小、角度；眼到嘴的距離決定臉的長短（限制在平均的 0.8～1.25 倍）。
+   * 最後確保使用者點的位置 (px, py) 在框裡：點的地方一定是臉。 */
+  function fromKeypoints(first, groups, iw, px, py) {
+    if (!first.kp || first.kp.length < 4) return null;
+    if (!faceTemplate) {
+      const n = FACE_TEMPLATE.split(",").map((s) => Number(s) / 200);
+      faceTemplate = [];
+      for (let i = 0; i < n.length; i += 2) faceTemplate.push([n[i], n[i + 1]]);
+    }
+    const T = faceTemplate, mouthY = (T[13][1] + T[14][1]) / 2;
+    const near = groups.filter((h) => h.score >= 0.6 && h.kp && h.kp.length >= 4 &&
+      Math.hypot(h.cx - first.cx, h.cy - first.cy) < first.w * 0.6 && h.w < first.w * 1.6 && h.w > first.w / 1.6);
+    if (!near.includes(first)) near.push(first);
+    // 關鍵點可靠的（兩眼分得開）：兩眼、嘴加權平均
+    let W = 0, e1x = 0, e1y = 0, e2x = 0, e2y = 0, kx = 0, ky = 0;
+    for (const h of near) {
+      if (!eyeGap(h)) continue;
+      const k = h.kp, wt = h.score * h.votes, [a, b] = k[0][0] < k[1][0] ? [k[0], k[1]] : [k[1], k[0]];   // 裁切（已轉正）裡左邊那隻眼
+      W += wt; e1x += a[1] * wt; e1y += a[2] * wt; e2x += b[1] * wt; e2y += b[2] * wt; kx += k[3][1] * wt; ky += k[3][2] * wt;
+    }
+    let d, ex, mx, my, sy = 1;
+    if (W > 0) {
+      e1x /= W; e1y /= W; e2x /= W; e2y /= W; kx /= W; ky /= W;
+      d = Math.hypot(e2x - e1x, e2y - e1y);
+      ex = [(e2x - e1x) / d, (e2y - e1y) / d];
+      mx = (e1x + e2x) / 2; my = (e1y + e2y) / 2;
+      sy = clamp(((kx - mx) * -ex[1] + (ky - my) * ex[0]) / d / mouthY, 0.8, 1.25);
+    } else {
+      // 每個角度的兩眼關鍵點都擠在一起：戴面罩的暗臉（相簿 3 第 11 張）。偵測器把面罩當成臉，框的中心落在面罩上，
+      // 真正的眼睛在框中心往上約 0.55 個框寬（實測 0.53）。臉當成正的，眼距取框寬的 0.48 倍
+      let cx = 0, cy = 0, w = 0;
+      for (const h of near) { const wt = h.score * h.votes; W += wt; cx += h.cx * wt; cy += h.cy * wt; w += h.w * wt; }
+      cx /= W; cy /= W; w /= W;
+      d = w * 0.48; ex = [1, 0]; mx = cx; my = cy - w * 0.55;
+    }
+    const ey = [-ex[1], ex[0]];
+    const lm = T.map(([u, v]) => [(mx + (u * ex[0] + v * sy * ey[0]) * d) / iw, (my + (u * ex[1] + v * sy * ey[1]) * d) / iw]);
+    // 點的位置跑到框外：整張臉平移到點的位置剛好在框邊上（點在瀏海、下巴時只挪最少，不把框拖離臉）
+    const [x0, y0, x1, y1] = boxOf(lm), x = px / iw, y = py / iw, m = 0;
+    const dx = x < x0 + m ? x - x0 - m : x > x1 - m ? x - x1 + m : 0;
+    const dy = y < y0 + m ? y - y0 - m : y > y1 - m ? y - y1 + m : 0;
+    return dx || dy ? lm.map(([u, v]) => [u + dx, v + dy]) : lm;
   }
 
   /** 整張圖找臉。偵測模型的輸入只有 128px，團照裡的臉太小會漏，所以切成大中小三種格子各找一次，再合併。 */
+  const AUTO_MIN = 0.6;
   async function detectFaces(img, vision, onProgress, alive) {
     const iw = img.naturalWidth, ih = img.naturalHeight, short = Math.min(iw, ih), tiles = [];
     for (const f of [1, 0.5, 0.25]) {
@@ -892,9 +1021,16 @@
     }
     const faces = [];
     for (const c of keep) {
-      const side = Math.max(c.box[2] - c.box[0], c.box[3] - c.box[1]) * 2.4;
-      const lm = landmarksAt(img, vision.strict, (c.box[0] + c.box[2]) / 2, (c.box[1] + c.box[3]) / 2, side);
-      if (lm && !faces.some((f) => iou(boxOf(f), boxOf(lm)) > 0.4)) faces.push(lm);
+      // 偵測器分數太低的不算：相簿 3 第 11 張牆上的影子 0.52，測試照片裡真的臉最低 0.70
+      if (c.score < AUTO_MIN) continue;
+      const bw = c.box[2] - c.box[0], cx = (c.box[0] + c.box[2]) / 2, cy = (c.box[1] + c.box[3]) / 2;
+      const side = Math.max(bw, c.box[3] - c.box[1]) * 2.4;
+      const lm = landmarksAt(img, vision.strict, cx, cy, side);
+      if (!lm) continue;
+      // 特徵點的臉要和偵測器的臉框對得上：真的臉中心差不到 0.13 個臉寬，對不上的是看錯（實測 0.77）
+      const b = boxOf(lm);
+      if (Math.hypot((b[0] + b[2]) / 2 * iw - cx, (b[1] + b[3]) / 2 * iw - cy) > bw * 0.4) continue;
+      if (!faces.some((f) => iou(boxOf(f), b) > 0.4)) faces.push(lm);
       await tick();
       if (!alive()) return [];
     }
@@ -2075,7 +2211,9 @@
     const painted = () => new Promise((ok) => requestAnimationFrame(() => setTimeout(ok, 30)));
     async function addAt(x, y) {
       if (S.finding) return;
-      const existing = S.faces.find((f) => inBox(f.box, x, y));
+      // 點在已經有的臉框裡（和平常點臉選取一樣，框外放寬一點）：不再找，直接選那張臉
+      const existing = S.faces.filter((f) => { const b = f.box, w = b[2] - b[0], h = b[3] - b[1]; return inBox([b[0] - w * 0.12, b[1] - h * 0.25, b[2] + w * 0.12, b[3] + h * 0.1], x, y); })
+        .sort((a, b) => (a.box[2] - a.box[0]) - (b.box[2] - b.box[0]))[0];
       if (existing) { select(existing.id, true); return; }
       S.finding = true; S.miss = false; setStatus(t("找臉中…")); refresh();
       let lm = null;
@@ -2083,7 +2221,9 @@
       catch (err) { console.error("findAt", err); }
       S.finding = false; setStatus("");
       if (lm) {
-        const box = boxOf(lm), dup = S.faces.find((f) => iou(f.box, box) > 0.4);
+        // 找到的臉和已經有的臉重疊（框重疊夠多，或新框的中心落在舊框裡）：同一張臉，選它不新增
+        const box = boxOf(lm), c = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
+        const dup = S.faces.find((f) => iou(f.box, box) > 0.3 || inBox(f.box, c[0], c[1]));
         if (dup) { select(dup.id, true); return; }
         const face = { id: newId(), lm, box, ...blank(), saved: null, by: "" };
         S.faces.push(face);
