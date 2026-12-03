@@ -658,5 +658,112 @@ chk "$(curl -s -o /dev/null -w '%{http_code}' $RU)" 404 "and its history"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $DU)" 404 "and its colour history"
 chk "$(ls $TMP/data/looks/*/ 2>/dev/null | grep -c .)" 0 "and its edited previews"
 
+echo "— QA 補測：沒帶 / 帶錯 token（每個寫入端點都要 401，錯誤訊息三種語言）"
+# 每個請求換一個來源 IP，免得前面的錯誤次數觸發封鎖（429）
+bad() { local n=$(( $(cat $TMP/badn 2>/dev/null || echo 0) + 1 )); echo $n > $TMP/badn; curl -s -o /dev/null -w '%{http_code}' -H "X-Forwarded-For: 10.9.9.$n" "$@"; }
+QU=aa$(printf '%038d' 1)
+chk "$(bad -H 'Authorization: Bearer nope' $B/api/manage/me)" 401 "wrong token: me"
+chk "$(bad -H 'Authorization: Bearer ' $B/api/manage/albums)" 401 "empty bearer: albums"
+chk "$(bad -X HEAD -H 'Authorization: Bearer nope' $B/api/uploads/$QU)" 401 "wrong token: upload HEAD"
+chk "$(bad -X PUT -H 'Authorization: Bearer nope' -H 'Content-Range: bytes 0-3/4' -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: a.jpg' --data-binary abcd $B/api/uploads/$QU)" 401 "wrong token: upload PUT"
+chk "$(bad -X PUT -H 'Content-Range: bytes 0-3/4' --data-binary abcd $B/api/uploads/$QU)" 401 "no token: upload PUT"
+chk "$(bad -H 'Authorization: Bearer nope' -H 'Content-Type: application/json' -d '{"shas":[]}' $B/api/manage/backup-status)" 401 "wrong token: backup-status"
+chk "$(bad -H 'Authorization: Bearer nope' -H 'Content-Type: application/json' -d '{"stars":1}' $B/api/photos/${IDS[1]}/rating)" 401 "wrong token: rating"
+chk "$(bad -H 'Authorization: Bearer nope' -H 'Content-Type: application/json' -d '{"photo_ids":[]}' $B/api/manage/albums/cos_2026/delete-photos)" 401 "wrong token: delete-photos"
+chk "$(bad -X DELETE -H 'Authorization: Bearer nope' $B/api/manage/albums/cos_2026)" 401 "wrong token: delete album"
+chk "$(bad -H 'Authorization: Bearer nope' -H 'Content-Type: application/json' -d '{"recipe":{"a":1}}' $B/api/share/$KEY/develop/${IDS[1]})" 401 "wrong token: develop save"
+chk "$(bad -H 'Authorization: Bearer devtokX' $B/api/manage/me)" 401 "token with extra char"
+chk "$(bad -H 'Authorization: Bearer devto' $B/api/manage/me)" 401 "token prefix only"
+chk "$(curl -s -H 'X-Forwarded-For: 10.9.8.1' -H 'Accept-Language: en' -H 'Authorization: Bearer nope' $B/api/manage/me | j 'd["detail"]')" "Wrong device token" "401 in English"
+chk "$(curl -s -H 'X-Forwarded-For: 10.9.8.2' -H 'Accept-Language: ja' -H 'Authorization: Bearer nope' $B/api/manage/me | j 'd["detail"] != "裝置 token 錯誤"')" True "401 in Japanese is translated"
+chk "$(curl -s -H 'X-Forwarded-For: 10.9.8.3' -H 'Authorization: Bearer nope' $B/api/manage/me | j 'd["detail"]')" "裝置 token 錯誤" "401 in Chinese"
+
+echo "— QA 補測：上傳的邊界（非法 id / Content-Range / slug / 檔名、大小不符、中斷、重傳）"
+q() { curl -s -o /dev/null -w '%{http_code}' -X PUT -H "$T" "$@"; }
+chk "$(q -H 'Content-Range: bytes 0-3/4' -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: a.jpg' --data-binary abcd $B/api/uploads/ZZZZ$(printf '%036d' 0))" 400 "upload id not hex → 400"
+chk "$(q -H 'Content-Range: bytes 0-3/4' -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: a.jpg' --data-binary abcd $B/api/uploads/abc)" 400 "upload id too short → 400"
+chk "$(q -H 'Content-Range: 0-3/4' -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: a.jpg' --data-binary abcd $B/api/uploads/aa$(printf '%038d' 2))" 400 "bad Content-Range → 400"
+chk "$(q -H 'Content-Range: bytes 0-4/4' -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: a.jpg' --data-binary abcde $B/api/uploads/aa$(printf '%038d' 2))" 400 "range end >= total → 400"
+chk "$(q $B/api/uploads/aa$(printf '%038d' 2) -H 'Content-Range: bytes 0-3/4' -H 'X-SnapPipe-Album: ../etc' -H 'X-SnapPipe-Filename: a.jpg' --data-binary abcd)" 400 "album ../etc → 400"
+chk "$(q $B/api/uploads/aa$(printf '%038d' 2) -H 'Content-Range: bytes 0-3/4' -H 'X-SnapPipe-Album: a/b' -H 'X-SnapPipe-Filename: a.jpg' --data-binary abcd)" 400 "album with slash → 400"
+# 相簿名 '..' 是允許的（_nas_dest 會 strip 成 album），這裡只確認它不會被當成上一層：走到檔頭檢查（415）而不是 5xx
+chk "$(q $B/api/uploads/aa$(printf '%038d' 2) -H 'Content-Range: bytes 0-3/4' -H 'X-SnapPipe-Album: ..' -H 'X-SnapPipe-Filename: a.jpg' --data-binary abcd)" 415 "album '..' is just a name (reaches the JPEG check)"
+chk "$(q $B/api/uploads/aa$(printf '%038d' 2) -H 'Content-Range: bytes 0-3/4' -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: ../' --data-binary abcd)" 400 "filename '../' → 400"
+chk "$(q $B/api/uploads/aa$(printf '%038d' 3) -H 'Content-Range: bytes 5-8/9' -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: a.jpg' --data-binary abcd)" 409 "unknown upload starting mid-file → 409"
+# 路徑穿越的檔名：只留最後一段，檔案不能寫到資料夾外面
+cp $TMP/DSC00001.JPG $TMP/trav.jpg
+SZ=$(stat -f %z $TMP/trav.jpg)
+R=$(curl -s -X PUT -H "$T" -H "Content-Range: bytes 0-$((SZ-1))/$SZ" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: ../../..\..\evil.JPG' --data-binary @$TMP/trav.jpg $B/api/uploads/aa$(printf '%038d' 4))
+chk "$(echo $R | j 'd["complete"]')" True "traversal filename still uploads"
+chk "$(curl -s -H "$T" $B/api/manage/albums/qa_gap | j '[p["name"] for p in d["photos"]]')" "['evil.JPG']" "…stored as the last path part only"
+chk "$(ls $TMP | grep -c evil)" 0 "…nothing written outside the data folder"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" "$B/api/manage/albums/..%2F..%2Fetc")" 404 "manage slug traversal → 404"
+chk "$(curl -s -o /dev/null -w '%{http_code}' "$B/media/$KEY/o/..%2F..%2Fdata")" 404 "media id traversal → 404"
+# 大小在中途變了
+f=$TMP/DSC00002.JPG; SZ=$(stat -f %z $f); HALF=$((SZ/2)); UQ=aa$(printf '%038d' 5)
+head -c $HALF $f > $TMP/q1; tail -c $((SZ-HALF)) $f > $TMP/q2
+curl -s -o /dev/null -X PUT -H "$T" -H "Content-Range: bytes 0-$((HALF-1))/$SZ" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: Q2.JPG' --data-binary @$TMP/q1 $B/api/uploads/$UQ
+chk "$(q -H "Content-Range: bytes $HALF-$((SZ))/$((SZ+1))" --data-binary @$TMP/q2 $B/api/uploads/$UQ)" 400 "total changed mid-upload → 400"
+# 中斷：這一段宣告的比實際送來的長（連線斷掉）→ 400，offset 不前進，之後照 HEAD 續傳能完成
+head -c 100 $TMP/q2 > $TMP/q2short
+R=$(curl -s -i -X PUT -H "$T" -H "Content-Range: bytes $HALF-$((SZ-1))/$SZ" -H "Content-Length: 100" --data-binary @$TMP/q2short $B/api/uploads/$UQ)
+chk "$(echo "$R" | head -1 | awk '{print $2}')" 400 "chunk shorter than its range → 400"
+chk "$(curl -s -I -H "$T" $B/api/uploads/$UQ | grep -i upload-offset | tr -d '\r' | awk '{print $2}')" $HALF "…offset rolled back to before the chunk"
+R=$(curl -s -X PUT -H "$T" -H "Content-Range: bytes $HALF-$((SZ-1))/$SZ" --data-binary @$TMP/q2 $B/api/uploads/$UQ)
+chk "$(echo $R | j '(d["complete"], d["duplicate"])')" "(True, False)" "…and resuming from HEAD completes"
+chk "$(curl -s $B/media/$(curl -s -H "$T" $B/api/manage/albums/qa_gap | j 'd["share_key"]')/o/$(echo $R | j 'd["photo_id"]') | shasum -a 256 | awk '{print $1}')" "$(shasum -a 256 $f | awk '{print $1}')" "…and the stored file is byte-identical"
+# 內容壞掉但大小對：伺服器只看大小，壞的 JPG 會被擋（415），能重新從 0 傳
+head -c 200 $f > $TMP/bad.jpg; head -c $((SZ-200)) /dev/zero >> $TMP/bad.jpg
+chk "$(q -H "Content-Range: bytes 0-$((SZ-1))/$SZ" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: BAD.JPG' --data-binary @$TMP/bad.jpg $B/api/uploads/aa$(printf '%038d' 6))" 415 "same size, broken JPEG → 415"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -I -H "$T" $B/api/uploads/aa$(printf '%038d' 6))" 404 "…the failed upload is forgotten"
+chk "$(curl -s -X PUT -H "$T" -H "Content-Range: bytes 0-$((SZ-1))/$SZ" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: BAD.JPG' --data-binary @$f $B/api/uploads/aa$(printf '%038d' 6) | j 'd["complete"]')" True "…and the same id can start over"
+# 只有尾巴壞掉的 JPG（檔頭對、中間被截斷）
+head -c $((SZ*2/3)) $f > $TMP/trunc.jpg; TS=$(stat -f %z $TMP/trunc.jpg)
+R=$(curl -s -w ' %{http_code}' -X PUT -H "$T" -H "Content-Range: bytes 0-$((TS-1))/$TS" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: TRUNC.JPG' --data-binary @$TMP/trunc.jpg $B/api/uploads/aa$(printf '%038d' 7))
+chk "$(echo $R | awk '{print $NF}' | grep -cE '^(200|400|415)$')" 1 "truncated JPEG gets a clear answer"
+TSHA=$(shasum -a 256 $TMP/trunc.jpg | awk '{print $1}')
+chk "$(ls $TMP/data/originals/${TSHA:0:2}/$TSHA.jpg 2>/dev/null | wc -l | tr -d ' ')" 0 "…the rejected file is not left in originals"
+# 被拒的上傳要像 415 那樣被忘掉：不留半成品、不佔同時上傳的名額、可以用同一個 id 從 0 重傳
+chk "$(curl -s -o /dev/null -w '%{http_code}' -I -H "$T" $B/api/uploads/aa$(printf '%038d' 7))" 404 "…the rejected truncated upload is forgotten (HEAD → 404)"
+chk "$(curl -s -X PUT -H "$T" -H "Content-Range: bytes 0-$(( $(stat -f %z $TMP/DSC00003.JPG)-1 ))/$(stat -f %z $TMP/DSC00003.JPG)" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: TRUNC.JPG' --data-binary @$TMP/DSC00003.JPG $B/api/uploads/aa$(printf '%038d' 7) | j 'd.get("complete")')" True "…and the same id can start over with the good file"
+# 同一張重傳：另一個 upload id、同一本 → duplicate，不多一張，新星等寫進去
+N0=$(curl -s -H "$T" $B/api/manage/albums/qa_gap | j 'len(d["photos"])')
+R=$(put $f aa$(printf '%038d' 8) qa_gap -H 'X-SnapPipe-Stars: 5')
+chk "$(echo $R | j 'd["duplicate"]')" True "same photo, new upload id → duplicate"
+chk "$(curl -s -H "$T" $B/api/manage/albums/qa_gap | j 'len(d["photos"])')" "$N0" "…no extra photo"
+chk "$(curl -s -H "$T" $B/api/manage/albums/qa_gap | j '[p["stars"] for p in d["photos"] if p["name"]=="Q2.JPG"]')" "[5]" "…new stars applied"
+chk "$(put $f aa$(printf '%038d' 9) qa_gap2 | j 'd["duplicate"]')" False "same photo into another album → a new photo there"
+# 同時進行中的上傳上限（另一台裝置，不影響前面）
+for k in 1 2 3 4; do curl -s -o /dev/null -X PUT -H 'Authorization: Bearer tok2' -H 'Content-Range: bytes 0-0/10' -H 'X-SnapPipe-Album: qa_gap' -H "X-SnapPipe-Filename: p$k.jpg" --data-binary a $B/api/uploads/ab$(printf '%038d' $k); done
+chk "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Authorization: Bearer tok2' -H 'Content-Range: bytes 0-0/10' -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: p5.jpg' --data-binary a $B/api/uploads/ab$(printf '%038d' 5))" 429 "5th upload in flight → 429"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "$T" -H 'Content-Range: bytes 0-0/10' -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: p5.jpg' --data-binary a $B/api/uploads/ac$(printf '%038d' 5))" 200 "…the other device is not affected"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -I -H 'Authorization: Bearer tok2' $B/api/uploads/ac$(printf '%038d' 5))" 404 "HEAD of another device's upload → 404"
+
+echo "— QA 補測：分享連結的權限隔離（調色、預覽、修容）"
+QK=$(curl -s -H "$T" $B/api/manage/albums/qa_gap | j 'd["share_key"]')
+# QP 只在 qa_gap（evil.JPG），QP2 是 Q2.JPG（qa_gap2 也有同一張）
+QP=$(curl -s -H "$T" $B/api/manage/albums/qa_gap | j '[p["id"] for p in d["photos"] if p["name"]=="evil.JPG"][0]')
+QP2=$(curl -s -H "$T" $B/api/manage/albums/qa_gap | j '[p["id"] for p in d["photos"] if p["name"]=="Q2.JPG"][0]')
+QK2=$(curl -s -H "$T" $B/api/manage/albums/qa_gap2 | j 'd["share_key"]')
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"basic":{"exposure":1}}}' $B/api/share/$QK2/develop/$QP)" 404 "develop: album B's key can't write album A's photo"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/share/$QK2/develop/$QP)" 404 "develop: …nor read it"
+QPK=$(curl -s -X PUT -H "$T" -H 'Content-Type: application/json' -d "{\"name\":\"QA\",\"photo_ids\":[\"$QP\"]}" $B/api/manage/albums/qa_gap/people/person-qa | j 'd["share_key"]')
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"basic":{"exposure":1}}}' $B/api/share/$QPK/develop/$QP2)" 404 "develop: person link can't touch someone else's photo"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QPK/retouch/$QP2)" 404 "retouch: person link can't read someone else's photo"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"parent\":null,\"author\":\"x\",\"faces\":{\"faceaaaa\":$FA}}" $B/api/share/$QPK/retouch/$QP2)" 404 "retouch: …nor write it"
+DQ=$(curl -s -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"basic":{"exposure":1}}}' $B/api/share/$QK/develop/$QP2 | j 'd["commits"][0]["id"]')
+LQ=$(curl -s $B/api/share/$QK | j '[p.get("look") for p in d["photos"] if p["id"] == "'$QP2'"][0]')
+curl -s -o /dev/null -H "$T" -X POST --data-binary @$TMP/look.jpg "$B/api/share/$QK/look/$QP2?develop=$DQ&retouch="
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$QK/look/$LQ/p/$QP2)" 200 "look preview via the album key"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$QPK/look/$LQ/p/$QP2)" 404 "look preview: person link can't see someone else's"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$QK2/look/$LQ/p/$QP2)" 404 "look preview: another album's key can't see it"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -X POST --data-binary @$TMP/look.jpg "$B/api/share/$QPK/look/$QP2?develop=$DQ&retouch=")" 404 "look upload via a person link for someone else's photo → 404"
+
+echo "— QA 補測：容量與狀態"
+chk "$(curl -s $B/healthz | j '(d["ok"], type(d["free_gb"]).__name__)')" "(True, 'float')" "healthz without token"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'sorted(k for k in d if k in ("api","free_gb","storage","backup"))')" "['api', 'backup', 'free_gb', 'storage']" "me has api / capacity / backup"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'sorted(d["storage"])')" "['free_gb', 'total_gb', 'used_gb']" "storage numbers"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "{\"shas\":[$($PY -c "print(','.join(['\"'+'a'*64+'\"']*501))")]}" $B/api/manage/backup-status)" 200 "backup-status over 500 → answered (the first 500)"
+
 echo; echo "passed $pass, failed $fail"
 [ $fail -eq 0 ]
