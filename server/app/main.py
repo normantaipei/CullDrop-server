@@ -1010,7 +1010,17 @@ def finalize_upload(row, tmp: Path) -> dict:
     try:
         w, h = make_derivatives(dest, sha)
     except Exception as e:
-        raise HTTPException(400, f"無法讀取圖片：{e}")
+        # 檔頭對、內容不完整（例如截斷）的 JPG 會過 verify()，到這裡才解不開。
+        # 跟 415 一樣把這次上傳忘掉：不留孤兒檔、不佔同時上傳名額、同 id 可從 0 重傳。
+        # 只在沒有任何照片用到這個 sha 時才刪原檔和衍生檔。
+        with db() as con:
+            in_use = con.execute("SELECT 1 FROM photos WHERE photo_id=? LIMIT 1", (sha,)).fetchone()
+        if not in_use:
+            for kind in ("s", "t", "p"):
+                _unlink(derived_path(sha, kind))
+            _unlink(og_path(sha))
+            _unlink(dest)
+        _reject(row, tmp, 400, f"無法讀取圖片：{e}")
 
     now = time.time()
     with db() as con:
