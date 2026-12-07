@@ -334,6 +334,21 @@
   };
   const r5 = (v) => Math.round(v * 1e5) / 1e5;
 
+  /** 身體膚色統一的調色：[gamma, [r, g, b 倍率]]。match 是統一的程度（0～1），whiten 是身體美白的 gamma，疊在統一後面。
+   *  有 tone（臉和身體的代表色）時：代表色往臉的顏色線性走 match 那麼多。亮度差三成用倍率、七成用 gamma 拉：
+   *  全用倍率的話亮部一下就爆白，全用 gamma 的話暗部被提太多、皮膚變平；剩下的色調差也放進倍率，
+   *  所以拉滿時身體的代表色剛好等於臉的。舊的分析結果只有 gains，照舊直接乘。 */
+  function bodyTone(body, match, whiten) {
+    if (!body.tone || body.tone.length !== 6 || match <= 0) return [whiten, body.gains.map((g) => 1 + (g - 1) * match)];
+    const face = body.tone.slice(0, 3), skin = body.tone.slice(3, 6);
+    const luma = (c) => c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114;
+    const target = skin.map((v, i) => v + (face[i] - v) * match);
+    const from = clamp(luma(skin), 0.02, 0.98), to = clamp(luma(target), 0.02, 0.98);
+    const g = clamp(Math.log(to / Math.pow(to / from, 0.3)) / Math.log(from), 0.5, 2);
+    const mul = target.map((v, i) => clamp(v / Math.max(0.02, Math.pow(skin[i], g)), 0.7, 1.4));
+    return [clamp(g * whiten, 0.4, 2.5), mul.map((m) => clamp(Math.pow(m, whiten), 0.5, 1.6))];
+  }
+
   /** body：analyseBody() 找到的身體皮膚（沒有就不做身體的圖層） */
   function buildLook(lm, params, body) {
     const P = (i) => lm[i], shapes = {}, layers = [];
@@ -408,8 +423,8 @@
     const match = amount("bodyMatch"), bodyWhiten = amount("bodyWhiten");
     if (body && (match > 0 || bodyWhiten)) {
       shapes.body = body.shape;
-      layers.push(["color", ["body"], [], ...R(0.012 * s, bodyWhiten >= 0 ? 1 / (1 + 0.4 * bodyWhiten) : 1 - 0.3 * bodyWhiten),
-        R(...body.gains.map((g) => 1 + (g - 1) * match)), [0, 0, 0], ...R(1 - 0.06 * Math.max(bodyWhiten, 0), 0, 0)]);
+      const [bodyGamma, bodyMul] = bodyTone(body, match, bodyWhiten >= 0 ? 1 / (1 + 0.4 * bodyWhiten) : 1 - 0.3 * bodyWhiten);
+      layers.push(["color", ["body"], [], ...R(0.012 * s, bodyGamma), R(...bodyMul), [0, 0, 0], ...R(1 - 0.06 * Math.max(bodyWhiten, 0), 0, 0)]);
       // 統一是對齊「調過之後」的臉：臉有美白、冷暖、紅潤的話，身體照統一的程度跟著調，不然臉調白了身體還停在原本的膚色
       if (match > 0 && (whiten || warm || rosy)) {
         const follow = (v) => 1 + (v - 1) * match;
@@ -1053,8 +1068,31 @@
 
   const SEG = 256, SEG_BODY = 2, SEG_FACE = 3;       // 模型的輸入邊長；身體皮膚、臉部皮膚是第幾類
   const segCanvas = document.createElement("canvas");
+  // 膚色的代表色：照亮度排好，取中間偏亮那一段（第 25～95 百分位）的平均。整塊平均會被眼睛、眉毛、嘴唇、鼻孔和陰影拉暗，
+  // 白妝的臉尤其明顯，算出來的落差就比實際小，統一拉滿也補不齊。臉和身體用同一段，比的是同一種「受光的皮膚」
+  const TONE_LO = 0.25, TONE_HI = 0.95;
+  /** hist：每個亮度（0～255）一格 [個數, r 總和, g 總和, b 總和]。回傳代表色 [r, g, b]（0～1） */
+  function toneOf(hist) {
+    let total = 0;
+    for (let b = 0; b < 256; b++) total += hist[b * 4];
+    const lo = total * TONE_LO, hi = total * TONE_HI, sum = [0, 0, 0];
+    let seen = 0, n = 0;
+    for (let b = 0; b < 256 && seen < hi; b++) {
+      const count = hist[b * 4];
+      if (!count) continue;
+      const take = Math.min(seen + count, hi) - Math.max(seen, lo);      // 這一格落在範圍裡的個數
+      if (take > 0) { n += take; for (let c = 0; c < 3; c++) sum[c] += hist[b * 4 + 1 + c] * take / count; }
+      seen += count;
+    }
+    return sum.map((v) => (n ? v / n : 0) / 255);
+  }
+  const addTone = (hist, px, o) => {
+    const b = Math.round(px[o] * LUMA[0] + px[o + 1] * LUMA[1] + px[o + 2] * LUMA[2]) * 4;
+    hist[b]++; hist[b + 1] += px[o]; hist[b + 2] += px[o + 1]; hist[b + 3] += px[o + 2];
+  };
   /** 找出這張臉的主人露出來的身體皮膚，以及它和臉差多少顏色。
-   *  回傳 {shape: {box, png}, gains: [r, g, b]}（gains = 身體要乘多少才會和臉一樣）；找不到皮膚是 null。 */
+   *  回傳 {shape: {box, png}, gains: [r, g, b], tone: [臉的 r, g, b, 身體的 r, g, b]}；找不到皮膚是 null。
+   *  gains = 身體要乘多少才會和臉一樣（舊的公式用）；tone 是兩邊的代表色（0～1），新的公式用它分開拉亮度和色調 */
   function analyseBody(img, segmenter, face, faces) {
     const iw = img.naturalWidth, ih = img.naturalHeight, fb = face.box;
     const fw = (fb[2] - fb[0]) * iw, fh = (fb[3] - fb[1]) * iw, cx = (fb[0] + fb[2]) / 2 * iw, top = fb[1] * iw;
@@ -1085,11 +1123,11 @@
       }
       return inside;
     };
-    const owner = new Int16Array(w * h).fill(-1), skinOfFace = [0, 0, 0];
+    const owner = new Int16Array(w * h).fill(-1), faceHist = new Float64Array(256 * 4);
     let faceCount = 0;
     for (let py = 0; py < h; py++) for (let px = 0; px < w; px++) {
       const i = py * stride + px, o = (py * w + px) * 4, X = x0 + (px + 0.5) / k, Y = y0 + (py + 0.5) / k, mine = inOval(X, Y);
-      if (mine && faceSkin[i] + skin[i] > 0.6) { faceCount++; for (let c = 0; c < 3; c++) skinOfFace[c] += pixels[o + c]; }
+      if (mine && faceSkin[i] + skin[i] > 0.6) { faceCount++; addTone(faceHist, pixels, o); }
       if (mine || skin[i] < 0.3) continue;       // 自己的臉不算身體：模型有時會把臉的邊緣歸到身體皮膚
       let best = Infinity;
       for (let n = 0; n < axes.length; n++) {
@@ -1100,7 +1138,7 @@
     // 連在一起的一塊皮膚（一隻手、一條手臂）整塊歸同一個人：看這塊裡多數的點記給誰。不然一隻手會被切成兩半、調成兩種顏色
     const out = document.createElement("canvas");
     out.width = w; out.height = h;
-    const octx = out.getContext("2d"), data = octx.createImageData(w, h), body = [0, 0, 0], seen = new Uint8Array(w * h), votes = new Int32Array(axes.length);
+    const octx = out.getContext("2d"), data = octx.createImageData(w, h), bodyHist = new Float64Array(256 * 4), seen = new Uint8Array(w * h), votes = new Int32Array(axes.length);
     for (let i = 3; i < data.data.length; i += 4) data.data[i] = 255;
     let bodyCount = 0;
     for (let start = 0; start < w * h; start++) {
@@ -1117,17 +1155,21 @@
       if (votes.indexOf(Math.max(...votes)) !== me) continue;
       for (const q of blob) {
         const conf = skin[Math.floor(q / w) * stride + q % w];
-        data.data[q * 4] = data.data[q * 4 + 1] = data.data[q * 4 + 2] = Math.round(conf * 255);
-        if (conf > 0.6) { bodyCount++; for (let c = 0; c < 3; c++) body[c] += pixels[q * 4 + c]; }
+        // 遮罩的濃淡：模型有六成五把握是皮膚的就整個調，0.3～0.65 之間（邊緣）漸弱。直接拿把握度當濃淡的話，
+        // 手臂、肩膀大半只調到七八成，拉滿也和臉差一截
+        data.data[q * 4] = data.data[q * 4 + 1] = data.data[q * 4 + 2] = Math.round(clamp((conf - 0.3) / 0.35, 0, 1) * 255);
+        if (conf > 0.6) { bodyCount++; addTone(bodyHist, pixels, q * 4); }
       }
     }
     if (bodyCount < 12 || faceCount < 12) return null;
     octx.putImageData(data, 0, 0);
     const png = out.toDataURL("image/png").split(",")[1];
     maskImages.set(png, { src: out, ready: true });
+    const faceTone = toneOf(faceHist), skinTone = toneOf(bodyHist);
     return {
       shape: { box: [r5(x0 / iw), r5(y0 / iw), r5(x1 / iw), r5(y1 / iw)], png },
-      gains: [0, 1, 2].map((c) => clamp((skinOfFace[c] / faceCount) / Math.max(1, body[c] / bodyCount), 0.6, 1.5)),
+      gains: [0, 1, 2].map((c) => r5(clamp(faceTone[c] / Math.max(1 / 255, skinTone[c]), 0.6, 1.5))),
+      tone: [...faceTone, ...skinTone].map(r5),
     };
   }
 
@@ -1414,7 +1456,7 @@
         const skeleton = skeletonOf(img, pose, face);
         return neckFromSkin(img, segmenter, face, skeleton) || (skeleton && neckFromPose(img, skeleton, source, face)) || null;
       },
-      /** 第 index 張臉的主人露出來的身體皮膚：{shape: {box, png}, gains}，沒有是 null。faces 是照片上所有的臉（皮膚要分給離得近的人） */
+      /** 第 index 張臉的主人露出來的身體皮膚：{shape: {box, png}, gains, tone}，沒有是 null。faces 是照片上所有的臉（皮膚要分給離得近的人） */
       async skin(key, id, vendor, faces, index) {
         const { img } = await load(key, id);
         return analyseBody(img, await loadSegmenter(vendor), faces[index], faces);
