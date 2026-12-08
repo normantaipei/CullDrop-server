@@ -135,6 +135,12 @@ body.rt-open { overflow: hidden; }
 .rt-hue input::-moz-range-track { height: 6px; border-radius: 3px; background: linear-gradient(to right, hsl(30 85% 55%), hsl(75 85% 50%), hsl(120 70% 45%), hsl(165 75% 45%), hsl(210 85% 55%), hsl(255 75% 60%), hsl(300 70% 55%), hsl(345 80% 55%), hsl(30 85% 55%)); }
 .rt-hue input::-moz-range-progress { background: none; }
 .rt-slider input:disabled { opacity: 0.35; cursor: default; }
+/* 瞳色要不要上到這隻眼睛：三段開關（自動／上色／不上色），自己佔一整列 */
+.rt-eye .rt-seg { grid-area: bar; display: flex; gap: 4px; margin: 4px 0 2px; padding: 3px; border-radius: 9px; background: #26262C; }
+.rt-eye .rt-slider-val { grid-column: 2 / 4; font-size: 12px; }
+.rt-seg-btn { flex: 1; min-width: 0; padding: 6px 4px; border: 0; border-radius: 7px; background: none; color: var(--chip-ink); font: inherit; font-size: 13px; cursor: pointer; }
+.rt-seg-btn.on { background: #45454E; color: var(--ink); font-weight: 600; }
+.rt-seg-btn:disabled { opacity: 0.35; cursor: default; }
 .rt-slider input:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 6px; }
 .rt-presets { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 0 6px; }
 .rt-foot { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: auto; padding: 12px 14px; border-top: 1px solid var(--line); flex: none; }
