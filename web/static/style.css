@@ -129,6 +129,11 @@ body.rt-open { overflow: hidden; }
 .rt-slider input::-moz-range-track { height: 3px; border-radius: 2px; background: #33333A; }
 .rt-slider input::-moz-range-progress { height: 3px; border-radius: 2px; background: #9E9EA6; }
 .rt-slider input::-moz-range-thumb { width: 18px; height: 18px; border: 2px solid #212126; border-radius: 50%; background: #A1A1A8; }
+/* 瞳色色相：軌道畫成色相環（retouch.js 的瞳色：色相 = 210° + 180° × 滑桿值，中間是藍色，兩端是琥珀色），不畫左亮右暗 */
+.rt-hue input::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: linear-gradient(to right, hsl(30 85% 55%), hsl(75 85% 50%), hsl(120 70% 45%), hsl(165 75% 45%), hsl(210 85% 55%), hsl(255 75% 60%), hsl(300 70% 55%), hsl(345 80% 55%), hsl(30 85% 55%)); }
+.rt-hue input::-webkit-slider-thumb { margin-top: -8px; }
+.rt-hue input::-moz-range-track { height: 6px; border-radius: 3px; background: linear-gradient(to right, hsl(30 85% 55%), hsl(75 85% 50%), hsl(120 70% 45%), hsl(165 75% 45%), hsl(210 85% 55%), hsl(255 75% 60%), hsl(300 70% 55%), hsl(345 80% 55%), hsl(30 85% 55%)); }
+.rt-hue input::-moz-range-progress { background: none; }
 .rt-slider input:disabled { opacity: 0.35; cursor: default; }
 .rt-slider input:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 6px; }
 .rt-presets { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 0 6px; }

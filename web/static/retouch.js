@@ -15,7 +15,7 @@
       ["philtrum", "人中長度", -100], ["philtrumW", "人中寬度", -100], ["smile", "嘴角上揚", -100]]],
     ["皮膚", [["smooth", "磨皮", 0], ["blemish", "去瑕疵", 0], ["even", "均勻膚色", 0], ["shine", "去油光", 0], ["darkCircle", "淡化黑眼圈", 0], ["fold", "淡化法令紋", 0]]],
     ["膚色", [["whiten", "美白", -100], ["warm", "冷暖", -100], ["rosy", "紅潤", -100], ["bodyMatch", "身體膚色統一", 0], ["bodyWhiten", "身體美白", -100]]],
-    ["妝感", [["eyeBright", "亮眼", 0], ["teeth", "美牙", 0], ["lip", "唇色", -100], ["blush", "腮紅", 0]]],
+    ["妝感", [["eyeBright", "亮眼", 0], ["irisBright", "瞳孔亮度", -100], ["iris", "瞳色", 0], ["irisHue", "瞳色色相", -100], ["teeth", "美牙", 0], ["lip", "唇色", -100], ["blush", "腮紅", 0]]],
     ["身體", [["bodySlim", "瘦身", -100], ["shoulder", "肩膀寬度", -100], ["arm", "瘦手臂", -100], ["bust", "胸部大小", -100], ["waist", "瘦腰", -100],
       ["hip", "臀部大小", -100], ["thigh", "瘦大腿", -100], ["calf", "瘦小腿", -100], ["legLen", "腿長", -100]]],
   ];
@@ -349,6 +349,38 @@
     return [clamp(g * whiten, 0.4, 2.5), mul.map((m) => clamp(Math.pow(m, whiten), 0.5, 1.6))];
   }
 
+  /** 虹膜：MediaPipe 的 468（A）、473（B）是虹膜中心，後面四個點是虹膜的上下左右邊。回傳 [中心, 半徑]。
+   *  半徑取四個邊到中心的平均，收在眼睛寬度的 0.12～0.32 倍；沒有那四個點（手機內建找臉的那種）用眼睛寬度的 0.2 倍 */
+  function irisOf(lm, center, outer, inner) {
+    const c = lm[center], w = dist(lm[outer], lm[inner]), edge = [1, 2, 3, 4].map((k) => lm[center + k]);
+    const r = edge.every(Boolean) ? edge.reduce((a, p) => a + dist(p, c), 0) / 4 : 0.2 * w;
+    return [c, clamp(r, 0.12 * w, 0.32 * w)];
+  }
+
+  /** 多邊形 pts 裁到凸多邊形 clip 裡面（Sutherland–Hodgman）：虹膜被眼皮蓋住的那一截不要上色 */
+  function clipConvex(pts, clip) {
+    const cc = clip.reduce((a, p) => [a[0] + p[0] / clip.length, a[1] + p[1] / clip.length], [0, 0]);
+    let out = pts;
+    for (let i = 0; i < clip.length && out.length; i++) {
+      const a = clip[i], b = clip[(i + 1) % clip.length];
+      const side = (p) => (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+      const inward = side(cc) >= 0 ? 1 : -1, input = out;
+      out = [];
+      for (let j = 0; j < input.length; j++) {
+        const p = input[j], q = input[(j + 1) % input.length], sp = side(p) * inward, sq = side(q) * inward;
+        if (sp >= 0) out.push(p);
+        if ((sp >= 0) !== (sq >= 0)) { const t = sp / (sp - sq); out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]); }
+      }
+    }
+    return out;
+  }
+
+  /** 多邊形的面積（鞋帶公式） */
+  const areaOf = (pts) => Math.abs(pts.reduce((a, p, i) => { const q = pts[(i + 1) % pts.length]; return a + p[0] * q[1] - q[0] * p[1]; }, 0)) / 2;
+
+  /** 色相（度）→ 最鮮豔的那個顏色 [r, g, b]（0～1） */
+  const hueRGB = (deg) => [0, 8, 4].map((n) => { const k = (n + deg / 30) % 12; return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1)); });
+
   /** body：analyseBody() 找到的身體皮膚（沒有就不做身體的圖層） */
   function buildLook(lm, params, body) {
     const P = (i) => lm[i], shapes = {}, layers = [];
@@ -442,6 +474,35 @@
     if (bright > 0) {
       const m = r5(1 + 0.08 * bright), d = r5(-0.02 * bright);
       layers.push(["color", [ring("eyeA"), ring("eyeB")], [], ...R(0.006 * s, 1 / (1 + 0.3 * bright)), [m, m, m], [d, d, d], ...R(1 + 0.2 * bright, 0, 0)]);
+    }
+    // 瞳色、瞳孔亮度：只動虹膜露出來的那一塊（虹膜的圓裁到眼睛的開口裡），中間的瞳孔挖掉、保持黑的
+    const iris = amount("iris"), irisLight = amount("irisBright");
+    if (iris > 0 || irisLight) {
+      const inc = [], exc = [];
+      let feather = 0;
+      for (const [side, center, outer, inner] of [["A", 468, 33, 133], ["B", 473, 263, 362]]) {
+        const [c, r] = irisOf(lm, center, outer, inner);
+        const circle = (k, n) => Array.from({ length: n }, (_, i) => [c[0] + Math.cos(i / n * 2 * Math.PI) * r * k, c[1] + Math.sin(i / n * 2 * Math.PI) * r * k]);
+        const open = clipConvex(RING["eye" + side].map(P), circle(1, 20));
+        if (!(r > 0) || open.length < 3 || areaOf(open) < 0.05 * Math.PI * r * r) continue;          // 閉眼、瞇眼：露出來的虹膜不到 5%
+        inc.push(use("iris" + side, () => open));
+        exc.push(use("pupil" + side, () => circle(0.38, 12)));
+        feather = Math.max(feather, 0.15 * r);
+      }
+      if (inc.length) {
+        // 瞳色：往色相的方向加顏色。深色的虹膜（黑、深咖啡）光用倍率染不上色，所以先用 gamma 提亮一點，再加上色差、拉飽和度。
+        // 色相 0 是藍色，往兩邊各轉半圈，兩端都是琥珀色（滑桿的底色照這個畫，style.css 的 .rt-hue）
+        if (iris > 0) {
+          const rgb = hueRGB(210 + 180 * amount("irisHue")), l = rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114;
+          const n = Math.hypot(rgb[0] - l, rgb[1] - l, rgb[2] - l), d = rgb.map((c) => (c - l) / n);      // 色差統一成長度 1：每個色相一樣濃
+          layers.push(["color", inc, exc, ...R(feather, 1 / (1 + 0.45 * iris)), R(...d.map((c) => 1 + 0.2 * iris * c)), R(...d.map((c) => 0.13 * iris * c)), ...R(1 + 0.25 * iris, 0, 0)]);
+        }
+        // 瞳孔亮度：虹膜整塊提亮（清透）或壓暗（深邃）
+        if (irisLight) {
+          const m = 1 + 0.1 * irisLight;
+          layers.push(["color", inc, exc, ...R(feather, irisLight >= 0 ? 1 / (1 + 0.7 * irisLight) : 1 - 0.6 * irisLight), R(m, m, m), [0, 0, 0], ...R(1 + 0.15 * irisLight, 0, 0)]);
+        }
+      }
     }
     // 美牙：嘴唇裡面夠亮的地方（牙齒）去黃提亮；舌頭和陰影不夠亮，不會被動到
     const teeth = amount("teeth");
@@ -1577,7 +1638,7 @@
     for (const [group, items] of GROUPS) {
       const box = el("div", "rt-group");
       for (const [k, label, min] of items) {
-        const row = el("div", "rt-slider");
+        const row = el("div", k === "irisHue" ? "rt-slider rt-hue" : "rt-slider");
         const name = el("span", "rt-slider-name", t(label)), val = el("span", "rt-slider-val", "0"), zero = el("button", "rt-zero", "↺");
         const input = el("input"); input.type = "range"; input.min = min; input.max = 100; input.step = 1; input.value = 0;
         input.setAttribute("aria-label", t(label));
