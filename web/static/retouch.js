@@ -15,11 +15,14 @@
       ["philtrum", "人中長度", -100], ["philtrumW", "人中寬度", -100], ["smile", "嘴角上揚", -100]]],
     ["皮膚", [["smooth", "磨皮", 0], ["blemish", "去瑕疵", 0], ["even", "均勻膚色", 0], ["shine", "去油光", 0], ["darkCircle", "淡化黑眼圈", 0], ["fold", "淡化法令紋", 0]]],
     ["膚色", [["whiten", "美白", -100], ["warm", "冷暖", -100], ["rosy", "紅潤", -100], ["bodyMatch", "身體膚色統一", 0], ["bodyWhiten", "身體美白", -100]]],
-    ["妝感", [["eyeBright", "亮眼", 0], ["teeth", "美牙", 0], ["lip", "唇色", -100], ["blush", "腮紅", 0]]],
+    ["妝感", [["eyeBright", "亮眼", 0], ["irisBright", "瞳孔亮度", -100], ["iris", "瞳色", 0], ["irisHue", "瞳色色相", -100], ["irisL", "照片左邊的眼睛", -100, "eye"], ["irisR", "照片右邊的眼睛", -100, "eye"], ["teeth", "美牙", 0], ["lip", "唇色", -100], ["blush", "腮紅", 0]]],
     ["身體", [["bodySlim", "瘦身", -100], ["shoulder", "肩膀寬度", -100], ["arm", "瘦手臂", -100], ["bust", "胸部大小", -100], ["waist", "瘦腰", -100],
       ["hip", "臀部大小", -100], ["thigh", "瘦大腿", -100], ["calf", "瘦小腿", -100], ["legLen", "腿長", -100]]],
   ];
   const SLIDERS = GROUPS.flatMap((g) => g[1]);
+  // 第四欄是 "eye" 的（irisL、irisR）：瞳色要不要上到這隻眼睛。0 自動（看得到虹膜才上）、正的一定上、負的不上。介面是三段開關，不是滑桿
+  /** 一條滑桿的值寫成字：三段開關寫「自動／上色／不上色」，其他寫 +35 */
+  const valueText = (item, v) => (item[3] === "eye" ? t(v > 0 ? "上色" : v < 0 ? "不上色" : "自動") : signed(v));
   const BODY_SLIDERS = ["bodyMatch", "bodyWhiten"];      // 要先知道哪裡是身體的皮膚才能用的
   const SHAPE_TAB = GROUPS.findIndex((g) => g[0] === "身體") + 1;      // 身體那一頁是第幾個分頁（第 0 頁是一鍵美顏）
   const SHAPE_SLIDERS = GROUPS[SHAPE_TAB - 1][1].map((item) => item[0]);      // 要先找到骨架才能用的
@@ -349,8 +352,100 @@
     return [clamp(g * whiten, 0.4, 2.5), mul.map((m) => clamp(Math.pow(m, whiten), 0.5, 1.6))];
   }
 
-  /** body：analyseBody() 找到的身體皮膚（沒有就不做身體的圖層） */
-  function buildLook(lm, params, body) {
+  /** 虹膜：MediaPipe 的 468（A）、473（B）是虹膜中心，後面四個點是虹膜的上下左右邊。回傳 [中心, 半徑]。
+   *  半徑取四個邊到中心的平均，收在眼睛寬度的 0.12～0.32 倍；沒有那四個點（手機內建找臉的那種）用眼睛寬度的 0.2 倍 */
+  function irisOf(lm, center, outer, inner) {
+    const c = lm[center], w = dist(lm[outer], lm[inner]), edge = [1, 2, 3, 4].map((k) => lm[center + k]);
+    const r = edge.every(Boolean) ? edge.reduce((a, p) => a + dist(p, c), 0) / 4 : 0.2 * w;
+    return [c, clamp(r, 0.12 * w, 0.32 * w)];
+  }
+
+  /** 多邊形 pts 裁到凸多邊形 clip 裡面（Sutherland–Hodgman）：虹膜被眼皮蓋住的那一截不要上色 */
+  function clipConvex(pts, clip) {
+    const cc = clip.reduce((a, p) => [a[0] + p[0] / clip.length, a[1] + p[1] / clip.length], [0, 0]);
+    let out = pts;
+    for (let i = 0; i < clip.length && out.length; i++) {
+      const a = clip[i], b = clip[(i + 1) % clip.length];
+      const side = (p) => (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+      const inward = side(cc) >= 0 ? 1 : -1, input = out;
+      out = [];
+      for (let j = 0; j < input.length; j++) {
+        const p = input[j], q = input[(j + 1) % input.length], sp = side(p) * inward, sq = side(q) * inward;
+        if (sp >= 0) out.push(p);
+        if ((sp >= 0) !== (sq >= 0)) { const t = sp / (sp - sq); out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]); }
+      }
+    }
+    return out;
+  }
+
+  /** 點在不在多邊形裡（射線法） */
+  function inPoly(poly, x, y) {
+    let inside = false;
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i], b = poly[(i + poly.length - 1) % poly.length];
+      if ((a[1] > y) !== (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0]) inside = !inside;
+    }
+    return inside;
+  }
+  /** 排好序後第 q 的位置（0～1）的值 */
+  const quantile = (values, q) => { const v = Float64Array.from(values).sort(); return v[Math.min(v.length - 1, Math.floor(q * v.length))]; };
+
+  /** 每隻眼睛的虹膜看不看得到（瞳色、瞳孔亮度的自動判斷；使用者可以用 irisL / irisR 的開關蓋過）。
+   *  MediaPipe 在閉眼、往下看的照片上常把眼睛的開口描得比實際大，光看特徵點會把睫毛當成虹膜上色，所以要看照片。
+   *  三個條件都要過才算看得到（拿 42 張臉、84 隻眼睛人工標過調的門檻）：
+   *  - 開口高度（159–145、386–374）至少是虹膜直徑的 0.63 倍：真正閉著的眼睛大多在 0.62 以下
+   *  - 不能暗到幾乎全黑（虹膜或兩側的亮度至少 0.15）：暗成這樣上色只會變成一團發光
+   *  - 虹膜和兩側的眼白分得開：顏色差 ≥ 0.065（放大片），或亮度差 ≥ 六成（深色的虹膜）。閉眼時那一條全是睫毛，兩樣都很小
+   *  取樣：沿兩眼連線的方向，虹膜中間 ±0.75r、兩側 1.15～2.2r，各取一條 ±0.2r 高的帶子，只算眼睛開口裡面的點。
+   *  source 是原圖的 canvas，lm 是等比座標的特徵點。回傳 {A, B, detail}：A / B 是 true（看得到）或 false */
+  function eyesVisible(source, lm) {
+    const iw = source.width, ih = source.height, ctx = source.getContext("2d", { willReadFrequently: true });
+    const out = { detail: {} }, luma = (p) => p[0] * LUMA[0] + p[1] * LUMA[1] + p[2] * LUMA[2];
+    for (const [side, center, outer, inner, up, low] of [["A", 468, 33, 133, 159, 145], ["B", 473, 263, 362, 386, 374]]) {
+      const [c0, r0] = irisOf(lm, center, outer, inner), C = [c0[0] * iw, c0[1] * iw], r = r0 * iw;
+      const o = [lm[outer][0] * iw, lm[outer][1] * iw], e = [lm[inner][0] * iw, lm[inner][1] * iw], ew = dist(o, e);
+      const u = ew > 0 ? [(e[0] - o[0]) / ew, (e[1] - o[1]) / ew] : [1, 0], v = [-u[1], u[0]];
+      const poly = RING["eye" + side].map((k) => [lm[k][0] * iw, lm[k][1] * iw]);
+      const reach = 2.45 * r, x0 = Math.max(0, Math.floor(C[0] - reach)), y0 = Math.max(0, Math.floor(C[1] - reach));
+      const x1 = Math.min(iw, Math.ceil(C[0] + reach)), y1 = Math.min(ih, Math.ceil(C[1] + reach)), w = x1 - x0;
+      if (!(r > 0) || w < 2 || y1 - y0 < 2) { out[side] = false; continue; }
+      const data = ctx.getImageData(x0, y0, w, y1 - y0).data;
+      const band = (a0, a1, b0, b1) => {
+        const pts = [];
+        for (let j = 0; j < 8; j++) for (let k = 0; k < 5; k++) {
+          const a = (a0 + (a1 - a0) * (j + 0.5) / 8) * r, b = (b0 + (b1 - b0) * (k + 0.5) / 5) * r;
+          const x = C[0] + u[0] * a + v[0] * b, y = C[1] + u[1] * a + v[1] * b;
+          if (!inPoly(poly, x, y)) continue;
+          const q = ((clamp(Math.floor(y), y0, y1 - 1) - y0) * w + clamp(Math.floor(x), x0, x1 - 1) - x0) * 4;
+          pts.push([data[q] / 255, data[q + 1] / 255, data[q + 2] / 255]);
+        }
+        return pts;
+      };
+      const middle = band(-0.75, 0.75, -0.25, 0.25);
+      const iris = middle.length ? quantile(middle.map(luma), 0.5) : 0;
+      const ci = middle.length ? [0, 1, 2].map((k) => quantile(middle.map((p) => p[k]), 0.5)) : null;
+      let white = 0, chroma = 0;
+      for (const pts of [band(-2.2, -1.15, -0.2, 0.2), band(1.15, 2.2, -0.2, 0.2)]) {
+        if (pts.length < 4 || !ci) continue;
+        white = Math.max(white, quantile(pts.map(luma), 0.75));
+        const cs = [0, 1, 2].map((k) => quantile(pts.map((p) => p[k]), 0.5)), li = luma(ci), ls = luma(cs);
+        chroma = Math.max(chroma, Math.hypot(ci[0] - li - (cs[0] - ls), ci[1] - li - (cs[1] - ls), ci[2] - li - (cs[2] - ls)));
+      }
+      const contrast = (white - iris) / Math.max(0.04, white), open = dist(lm[up], lm[low]) / (2 * r0);
+      out[side] = open >= 0.63 && Math.max(iris, white) >= 0.15 && (chroma >= 0.065 || contrast >= 0.6);
+      out.detail[side] = { open: r5(open), light: r5(Math.max(iris, white)), chroma: r5(chroma), contrast: r5(contrast) };
+    }
+    return out;
+  }
+
+  /** 多邊形的面積（鞋帶公式） */
+  const areaOf = (pts) => Math.abs(pts.reduce((a, p, i) => { const q = pts[(i + 1) % pts.length]; return a + p[0] * q[1] - q[0] * p[1]; }, 0)) / 2;
+
+  /** 色相（度）→ 最鮮豔的那個顏色 [r, g, b]（0～1） */
+  const hueRGB = (deg) => [0, 8, 4].map((n) => { const k = (n + deg / 30) % 12; return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1)); });
+
+  /** body：analyseBody() 找到的身體皮膚（沒有就不做身體的圖層）；eyes：eyesVisible() 的結果（虹膜看不看得到，沒有就當看得到） */
+  function buildLook(lm, params, body, eyes) {
     const P = (i) => lm[i], shapes = {}, layers = [];
     const amount = (k) => clamp(params[k] || 0, -100, 100) / 100;
     const eyeA = mid(P(33), P(133)), eyeB = mid(P(362), P(263)), eyeMid = mid(eyeA, eyeB);
@@ -442,6 +537,38 @@
     if (bright > 0) {
       const m = r5(1 + 0.08 * bright), d = r5(-0.02 * bright);
       layers.push(["color", [ring("eyeA"), ring("eyeB")], [], ...R(0.006 * s, 1 / (1 + 0.3 * bright)), [m, m, m], [d, d, d], ...R(1 + 0.2 * bright, 0, 0)]);
+    }
+    // 瞳色、瞳孔亮度：只動虹膜露出來的那一塊（虹膜的圓裁到眼睛的開口裡），中間的瞳孔挖掉、保持黑的
+    const iris = amount("iris"), irisLight = amount("irisBright");
+    if (iris > 0 || irisLight) {
+      const inc = [], exc = [];
+      let feather = 0;
+      for (const [side, key, center, outer, inner] of [["A", "irisL", 468, 33, 133], ["B", "irisR", 473, 263, 362]]) {
+        // 使用者的開關優先；自動的話，判斷看不到虹膜（閉眼、只有睫毛）就不上
+        const want = amount(key);
+        if (want < 0 || (want === 0 && eyes && eyes[side] === false)) continue;
+        const [c, r] = irisOf(lm, center, outer, inner);
+        const circle = (k, n) => Array.from({ length: n }, (_, i) => [c[0] + Math.cos(i / n * 2 * Math.PI) * r * k, c[1] + Math.sin(i / n * 2 * Math.PI) * r * k]);
+        const open = clipConvex(RING["eye" + side].map(P), circle(1, 20));
+        if (!(r > 0) || open.length < 3 || areaOf(open) < (want > 0 ? 1e-12 : 0.05 * Math.PI * r * r)) continue;      // 露出來的虹膜不到 5%（閉眼）；開關打開的話只要有一點就上
+        inc.push(use("iris" + side, () => open));
+        exc.push(use("pupil" + side, () => circle(0.38, 12)));
+        feather = Math.max(feather, 0.15 * r);
+      }
+      if (inc.length) {
+        // 瞳色：往色相的方向加顏色。深色的虹膜（黑、深咖啡）光用倍率染不上色，所以先用 gamma 提亮一點，再加上色差、拉飽和度。
+        // 色相 0 是藍色，往兩邊各轉半圈，兩端都是琥珀色（滑桿的底色照這個畫，style.css 的 .rt-hue）
+        if (iris > 0) {
+          const rgb = hueRGB(210 + 180 * amount("irisHue")), l = rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114;
+          const n = Math.hypot(rgb[0] - l, rgb[1] - l, rgb[2] - l), d = rgb.map((c) => (c - l) / n);      // 色差統一成長度 1：每個色相一樣濃
+          layers.push(["color", inc, exc, ...R(feather, 1 / (1 + 0.45 * iris)), R(...d.map((c) => 1 + 0.2 * iris * c)), R(...d.map((c) => 0.13 * iris * c)), ...R(1 + 0.25 * iris, 0, 0)]);
+        }
+        // 瞳孔亮度：虹膜整塊提亮（清透）或壓暗（深邃）
+        if (irisLight) {
+          const m = 1 + 0.1 * irisLight;
+          layers.push(["color", inc, exc, ...R(feather, irisLight >= 0 ? 1 / (1 + 0.7 * irisLight) : 1 - 0.6 * irisLight), R(m, m, m), [0, 0, 0], ...R(1 + 0.15 * irisLight, 0, 0)]);
+        }
+      }
     }
     // 美牙：嘴唇裡面夠亮的地方（牙齒）去黃提亮；舌頭和陰影不夠亮，不會被動到
     const teeth = amount("teeth");
@@ -1456,6 +1583,11 @@
         const skeleton = skeletonOf(img, pose, face);
         return neckFromSkin(img, segmenter, face, skeleton) || (skeleton && neckFromPose(img, skeleton, source, face)) || null;
       },
+      /** 這張臉兩隻眼睛的虹膜看不看得到（瞳色的自動判斷）：{A, B, detail}，A / B 是 true / false。lm 是 478 個點 */
+      async eyes(key, id, vendor, lm) {
+        const { source } = await load(key, id);
+        return eyesVisible(source, lm);
+      },
       /** 第 index 張臉的主人露出來的身體皮膚：{shape: {box, png}, gains, tone}，沒有是 null。faces 是照片上所有的臉（皮膚要分給離得近的人） */
       async skin(key, id, vendor, faces, index) {
         const { img } = await load(key, id);
@@ -1576,8 +1708,23 @@
     addTab("一鍵", lookBox, []);
     for (const [group, items] of GROUPS) {
       const box = el("div", "rt-group");
-      for (const [k, label, min] of items) {
-        const row = el("div", "rt-slider");
+      for (const [k, label, min, kind] of items) {
+        if (kind === "eye") {
+          // 三段開關：自動（看得到虹膜才上色）／上色／不上色。右上角顯示自動判斷的結果
+          const row = el("div", "rt-slider rt-eye"), name = el("span", "rt-slider-name", t(label)), val = el("span", "rt-slider-val", "");
+          const seg = el("div", "rt-seg"), buttons = [];
+          for (const [v, text] of [[0, "自動"], [100, "上色"], [-100, "不上色"]]) {
+            const b = el("button", "rt-seg-btn", t(text));
+            b.onclick = () => setParam(k, v);
+            seg.append(b); buttons.push([v, b]);
+          }
+          seg.setAttribute("role", "group"); seg.setAttribute("aria-label", t(label));
+          row.append(name, val, seg);
+          box.append(row);
+          sliderEls[k] = { eye: true, buttons, val };
+          continue;
+        }
+        const row = el("div", k === "irisHue" ? "rt-slider rt-hue" : "rt-slider");
         const name = el("span", "rt-slider-name", t(label)), val = el("span", "rt-slider-val", "0"), zero = el("button", "rt-zero", "↺");
         const input = el("input"); input.type = "range"; input.min = min; input.max = 100; input.step = 1; input.value = 0;
         input.setAttribute("aria-label", t(label));
@@ -1731,8 +1878,16 @@
       if (f.saved && sameParams(f.params, f.saved.params)) fromSaved(f);
       else if (f.lm) {
         f.prims = buildPrims(f.lm, f.params, f.neck || null); f.bprims = buildBody(f.lm, f.params, f.pose || null, S.asp);
-        Object.assign(f, buildLook(f.lm, f.params, f.body || null));
+        Object.assign(f, buildLook(f.lm, f.params, f.body || null, eyesOf(f)));
       }
+    }
+
+    /** 這張臉的虹膜看不看得到（瞳色的自動判斷）。看照片的像素，很快，第一次用到瞳色（或 always：介面要顯示）才算，算過就記在 f.eyes */
+    function eyesOf(f, always = false) {
+      if (f.eyes === undefined && f.lm && S.source && (always || f.params.iris || f.params.irisBright)) {
+        try { f.eyes = eyesVisible(S.source, f.lm); } catch { f.eyes = null; }
+      }
+      return f.eyes || null;
     }
 
     /** 第一次用到身體的滑桿：找這個人的骨架。f.pose：undefined 還沒找、null 正在找、false 找不到、其他是 33 個關節 */
@@ -1945,6 +2100,12 @@
       });
       for (const [k] of SLIDERS) {
         const v = f ? f.params[k] || 0 : 0, row = sliderEls[k];
+        if (row.eye) {
+          const auto = usable ? eyesOf(f, true) : null, seen = auto && auto[k === "irisL" ? "A" : "B"];
+          for (const [value, b] of row.buttons) { b.classList.toggle("on", Math.sign(v) === Math.sign(value)); b.disabled = !usable; }
+          row.val.textContent = v || !auto ? "" : seen ? t("看得到虹膜") : t("沒看到虹膜，不上色");
+          continue;
+        }
         // 身體的滑桿：骨架找到之後，照片裡看不到的部位那幾條不能調（已經有值的還是可以歸零）
         const hidden = usable && SHAPE_SLIDERS.includes(k) && f.poseKeys && !f.poseKeys.has(k) && !v;
         row.input.value = v; row.input.disabled = !usable || hidden; fill(row.input);
@@ -1990,7 +2151,7 @@
       for (const fid of c.changed) {
         const now = c.params[fid], old = before[fid] || {};
         if (!now) { lines.push(t("{face}　{what}", { face: faceLabel(fid), what: t("重設") })); continue; }
-        const parts = SLIDERS.filter(([k]) => (now[k] || 0) !== (old[k] || 0)).map(([k, label]) => `${t(label)} ${signed(now[k] || 0)}`);
+        const parts = SLIDERS.filter(([k]) => (now[k] || 0) !== (old[k] || 0)).map((item) => `${t(item[1])} ${valueText(item, now[item[0]] || 0)}`);
         lines.push(t("{face}　{what}", { face: faceLabel(fid), what: parts.join(t("、")) || t("微調") }));
       }
       return lines;
