@@ -517,7 +517,7 @@
     // 膚色：美白、冷暖、綠紫、紅潤合成一個調色圖層
     const whiten = amount("whiten"), warm = amount("warm"), tint = amount("tint"), rosy = amount("rosy");
     // 綠紫（Lightroom 的 Tint）：負的偏綠、正的偏紫（洋紅）。係數和 iOS RetouchBuilder 一樣，要改兩邊一起改
-    const tintMul = [1 + 0.02 * tint, 1 - 0.04 * tint, 1 + 0.02 * tint];
+    const tintMul = [1 + 0.05 * tint, 1 - 0.10 * tint, 1 + 0.05 * tint];
     // 臉的調色：[亮度曲線, RGB 倍率, 飽和度]。身體要跟著臉走的時候也用這一組
     const tone = [whiten >= 0 ? 1 / (1 + 0.4 * whiten) : 1 - 0.3 * whiten,
       [(1 + 0.06 * warm) * (1 + 0.05 * rosy), 1 - 0.025 * rosy, (1 - 0.06 * warm) * (1 + 0.01 * rosy)].map((v, i) => v * tintMul[i]),
