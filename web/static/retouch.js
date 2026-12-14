@@ -23,6 +23,17 @@
   // 第四欄是 "eye" 的（irisL、irisR）：瞳色要不要上到這隻眼睛。0 自動（看得到虹膜才上）、正的一定上、負的不上。介面是三段開關，不是滑桿
   /** 一條滑桿的值寫成字：三段開關寫「自動／上色／不上色」，其他寫 +35 */
   const valueText = (item, v) => (item[3] === "eye" ? t(v > 0 ? "上色" : v < 0 ? "不上色" : "自動") : signed(v));
+  // 調顏色的滑桿：軌道直接畫出往左、往右會變成什麼顏色（style.css 的 .rt-color 用 --track 畫）
+  const SKIN_LIGHT = "linear-gradient(to right, #7A4E33, #C99A78 50%, #FFF1E6)";
+  const COLOR_TRACKS = {
+    whiten: SKIN_LIGHT,
+    warm: "linear-gradient(to right, #4F8BE0, #CDBFB2 50%, #EE9A2E)",
+    tint: "linear-gradient(to right, #3FA84A, #CDBFB2 50%, #D24DB4)",
+    rosy: "linear-gradient(to right, #D8C79E, #DDB7A2 50%, #EC5F72)",
+    bodyWhiten: SKIN_LIGHT,
+    lip: "linear-gradient(to right, #C7AEA8, #D7837F 50%, #D8233F)",
+    blush: "linear-gradient(to right, #D9BBAA, #F2708F)",
+  };
   const BODY_SLIDERS = ["bodyMatch", "bodyWhiten"];      // 要先知道哪裡是身體的皮膚才能用的
   const SHAPE_TAB = GROUPS.findIndex((g) => g[0] === "身體") + 1;      // 身體那一頁是第幾個分頁（第 0 頁是一鍵美顏）
   const SHAPE_SLIDERS = GROUPS[SHAPE_TAB - 1][1].map((item) => item[0]);      // 要先找到骨架才能用的
@@ -1727,7 +1738,9 @@
           sliderEls[k] = { eye: true, buttons, val };
           continue;
         }
-        const row = el("div", k === "irisHue" ? "rt-slider rt-hue" : "rt-slider");
+        // 瞳色色相畫色相環（rt-hue）；其他調顏色的滑桿畫往左右會變成的顏色（rt-color）
+        const row = el("div", k === "irisHue" ? "rt-slider rt-hue" : COLOR_TRACKS[k] ? "rt-slider rt-color" : "rt-slider");
+        if (COLOR_TRACKS[k]) row.style.setProperty("--track", COLOR_TRACKS[k]);
         const name = el("span", "rt-slider-name", t(label)), val = el("span", "rt-slider-val", "0"), zero = el("button", "rt-zero", "↺");
         const input = el("input"); input.type = "range"; input.min = min; input.max = 100; input.step = 1; input.value = 0;
         input.setAttribute("aria-label", t(label));
