@@ -14,7 +14,7 @@
     ["嘴巴", [["mouth", "嘴巴大小", -100], ["mouthW", "嘴巴寬度", -100], ["lipUp", "上唇厚度", -100], ["lipLow", "下唇厚度", -100],
       ["philtrum", "人中長度", -100], ["philtrumW", "人中寬度", -100], ["smile", "嘴角上揚", -100]]],
     ["皮膚", [["smooth", "磨皮", 0], ["blemish", "去瑕疵", 0], ["even", "均勻膚色", 0], ["shine", "去油光", 0], ["darkCircle", "淡化黑眼圈", 0], ["fold", "淡化法令紋", 0]]],
-    ["膚色", [["whiten", "美白", -100], ["warm", "冷暖", -100], ["rosy", "紅潤", -100], ["bodyMatch", "身體膚色統一", 0], ["bodyWhiten", "身體美白", -100]]],
+    ["膚色", [["whiten", "美白", -100], ["warm", "冷暖", -100], ["tint", "綠紫", -100], ["rosy", "紅潤", -100], ["bodyMatch", "身體膚色統一", 0], ["bodyWhiten", "身體美白", -100]]],
     ["妝感", [["eyeBright", "亮眼", 0], ["irisBright", "瞳孔亮度", -100], ["iris", "瞳色", 0], ["irisHue", "瞳色色相", -100], ["irisL", "照片左邊的眼睛", -100, "eye"], ["irisR", "照片右邊的眼睛", -100, "eye"], ["teeth", "美牙", 0], ["lip", "唇色", -100], ["blush", "腮紅", 0]]],
     ["身體", [["bodySlim", "瘦身", -100], ["shoulder", "肩膀寬度", -100], ["arm", "瘦手臂", -100], ["bust", "胸部大小", -100], ["waist", "瘦腰", -100],
       ["hip", "臀部大小", -100], ["thigh", "瘦大腿", -100], ["calf", "瘦小腿", -100], ["legLen", "腿長", -100]]],
@@ -503,15 +503,18 @@
     if (even > 0) { const [inc, exc] = skin(); layers.push(["even", inc, exc, ...R(0.03 * s, Math.min(0.1, 0.1 * s), 0.6 * even)]); }
     const shine = amount("shine");
     if (shine > 0) { const [inc, exc] = skin(); layers.push(["shine", inc, exc, ...R(0.03 * s, Math.min(0.1, 0.12 * s), 0.85 * shine, 0.55)]); }
-    // 膚色：美白、冷暖、紅潤合成一個調色圖層
-    const whiten = amount("whiten"), warm = amount("warm"), rosy = amount("rosy");
+    // 膚色：美白、冷暖、綠紫、紅潤合成一個調色圖層
+    const whiten = amount("whiten"), warm = amount("warm"), tint = amount("tint"), rosy = amount("rosy");
+    // 綠紫（Lightroom 的 Tint）：負的偏綠、正的偏紫（洋紅）。係數和 iOS RetouchBuilder 一樣，要改兩邊一起改
+    const tintMul = [1 + 0.02 * tint, 1 - 0.04 * tint, 1 + 0.02 * tint];
     // 臉的調色：[亮度曲線, RGB 倍率, 飽和度]。身體要跟著臉走的時候也用這一組
     const tone = [whiten >= 0 ? 1 / (1 + 0.4 * whiten) : 1 - 0.3 * whiten,
-      [(1 + 0.06 * warm) * (1 + 0.05 * rosy), 1 - 0.025 * rosy, (1 - 0.06 * warm) * (1 + 0.01 * rosy)], 1 - 0.06 * Math.max(whiten, 0) + 0.1 * rosy];
-    if (whiten || warm || rosy) {
+      [(1 + 0.06 * warm) * (1 + 0.05 * rosy), 1 - 0.025 * rosy, (1 - 0.06 * warm) * (1 + 0.01 * rosy)].map((v, i) => v * tintMul[i]),
+      1 - 0.06 * Math.max(whiten, 0) + 0.1 * rosy];
+    if (whiten || warm || tint || rosy) {
       const [inc, exc] = skin();
       // 臉的輪廓在下巴底下沒有天然的邊（脖子也是皮膚），調得越重色差越明顯：羽化跟著強度放寬，最重時約 2 倍
-      const strong = Math.max(Math.abs(whiten), Math.abs(warm), Math.abs(rosy));
+      const strong = Math.max(Math.abs(whiten), Math.abs(warm), Math.abs(tint), Math.abs(rosy));
       layers.push(["color", inc, exc, ...R(Math.min(0.1, 0.06 * s * (1 + strong)), tone[0]), R(...tone[1]), [0, 0, 0], ...R(tone[2], 0, 0)]);
     }
     // 身體：把露出來的皮膚拉到和臉一樣的顏色（統一），或整個調亮調暗（美白）
@@ -520,8 +523,8 @@
       shapes.body = body.shape;
       const [bodyGamma, bodyMul] = bodyTone(body, match, bodyWhiten >= 0 ? 1 / (1 + 0.4 * bodyWhiten) : 1 - 0.3 * bodyWhiten);
       layers.push(["color", ["body"], [], ...R(0.012 * s, bodyGamma), R(...bodyMul), [0, 0, 0], ...R(1 - 0.06 * Math.max(bodyWhiten, 0), 0, 0)]);
-      // 統一是對齊「調過之後」的臉：臉有美白、冷暖、紅潤的話，身體照統一的程度跟著調，不然臉調白了身體還停在原本的膚色
-      if (match > 0 && (whiten || warm || rosy)) {
+      // 統一是對齊「調過之後」的臉：臉有美白、冷暖、綠紫、紅潤的話，身體照統一的程度跟著調，不然臉調白了身體還停在原本的膚色
+      if (match > 0 && (whiten || warm || tint || rosy)) {
         const follow = (v) => 1 + (v - 1) * match;
         layers.push(["color", ["body"], [], ...R(0.012 * s, follow(tone[0])), R(...tone[1].map(follow)), [0, 0, 0], ...R(follow(tone[2]), 0, 0)]);
       }
