@@ -171,9 +171,12 @@
         line([a, b], 0.30 * s, [d, d], [amount("neck") * 0.051 * s, amount("neck") * 0.051 * s]);
       }
     }
-    // 臉部大小：只縮放臉的範圍（頭部大小會連頭髮一起）
+    // 臉部大小：只縮放臉的範圍
     scale(mid(top, chin), 0.85 * s, 0.85 * tall, amount("face") * 0.2);
-    if (amount("head")) out.push(["s", r6((top[0] + chin[0]) / 2), r6((top[1] + chin[1]) / 2), r6(u[0]), r6(u[1]), r6(0.95 * tall), r6(0.95 * tall), r6(amount("head") * 0.12)]);
+    // 頭部大小：整顆頭（頭髮、耳朵、外輪廓）一起縮放。特徵點的 top 只到額頭頂，頭頂和頭髮還在它上面約 0.3 個臉長，
+    // 所以中心放在臉的中心再往上 0.15 個臉長（下巴到頭頂的正中間）。縮放的力道從中心往外遞減到 0，
+    // 範圍要比頭大一倍，頭的外輪廓才落在力道還有一半以上的地方、看得出跟著動；脖子、肩膀在範圍的外圈，只被輕輕帶到、不會斷開
+    scale(along(mid(top, chin), up, 0.15 * tall), 1.15 * tall, 1.3 * tall, amount("head") * 0.2);
     // 眼睛：[瞳孔, 外眼角, 內眼角]
     for (const [iris, outer, inner] of [[468, 33, 133], [473, 263, 362]]) {
       const c = lm[iris] || mid(P(outer), P(inner)), w = dist(P(outer), P(inner));
