@@ -4,7 +4,11 @@
 set -u
 PY=${1:-python3}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-TMP=$(mktemp -d); PORT=8766; B=http://127.0.0.1:$PORT; T="Authorization: Bearer devtok"
+# 埠號：SMOKE_PORT 指定；沒指定就請作業系統給一個空的（以前寫死 8766，被別的程式佔住時會打到別人的服務、跑出一整排假失敗）
+port_busy() { python3 -c "import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(('127.0.0.1', int(sys.argv[1]))) == 0 else 1)" "$1"; }
+PORT=${SMOKE_PORT:-$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")}
+if port_busy "$PORT"; then echo "✘ 埠 $PORT 已經有別的程式在聽，smoke 沒有跑。換一個：SMOKE_PORT=<埠號> $0，或不設 SMOKE_PORT 讓它自己挑"; exit 2; fi
+TMP=$(mktemp -d); B=http://127.0.0.1:$PORT; T="Authorization: Bearer devtok"
 fail=0; pass=0
 chk() { if [ "$1" = "$2" ]; then pass=$((pass+1)); else echo "✘ $3 (got $1, want $2)"; fail=$((fail+1)); fi }
 j() { python3 -c "import sys,json; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1" 2>/dev/null; }
@@ -31,8 +35,14 @@ echo 'ORIGINAL url:"https://odml.pa.googleapis.com/v1/log"' > $V/vision_bundle.m
 
 (cd "$ROOT/server" && CULLDROP_DATA=$TMP/data CULLDROP_NAS_DIR=$TMP/nas CULLDROP_NAS_POLL=0.2 CULLDROP_TRUSTED_PROXIES=127.0.0.1 CULLDROP_DEVICE_TOKENS="iphone:devtok,ipad:tok2" CULLDROP_PUBLIC_URL=https://photos.test CULLDROP_RETOUCH=1 CULLDROP_WEB=$ROOT/web \
   $PY -m uvicorn app.main:app --host 127.0.0.1 --port $PORT > $TMP/server.log 2>&1 &)
-for i in {1..40}; do curl -s $B/healthz >/dev/null && break; sleep 0.25; done
 trap 'pkill -f "uvicorn app.main:app --host 127.0.0.1 --port $PORT"; cp $TMP/server.log /tmp/smoke_server.log 2>/dev/null; rm -rf "$TMP"' EXIT
+for i in {1..40}; do curl -s $B/healthz >/dev/null && break; sleep 0.25; done
+# 確認回應的是剛起的這一個（這組 token 和 public_url 只有它有），不是就停，不要拿別人的回應跑檢查
+WHO=$(curl -s -H "$T" $B/api/manage/me | j '(d["device"], d["public_url"])')
+if [ "$WHO" != "('iphone', 'https://photos.test')" ]; then
+  echo "✘ $B 上回應的不是 smoke 自己起的伺服器（伺服器沒起來，或埠被佔），smoke 沒有跑。伺服器紀錄最後幾行："; tail -n 15 $TMP/server.log 2>/dev/null
+  exit 2
+fi
 
 put() { # put <file> <upload_id> <album> [extra headers...]
   local f=$1 uid=$2 album=$3; shift 3; local SZ=$(stat -f %z "$f")
