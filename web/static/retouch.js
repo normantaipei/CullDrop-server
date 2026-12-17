@@ -203,10 +203,18 @@
       line(pts, 0.8 * w, pts.map(() => up), pts.map(() => amount("browH") * 0.095 * w), 0.4 * w);
     }
     // 鼻翼
-    const noseW = dist(P(64), P(294));
+    // 鼻子的尺度：左右鼻翼在畫面上的距離。頭轉成側臉時兩個鼻翼幾乎疊在一起，這個距離會縮到剩一半，
+    // 鼻子的每一條滑桿作用範圍跟著縮成一小圈、看不出效果；所以用臉長（轉頭不會變）給它一個下限。
+    // 正臉的鼻翼距離大約是臉長的 0.19～0.27，下限不會碰到，結果和原本一樣
+    const alaW = dist(P(64), P(294)), noseW = Math.max(alaW, 0.19 * tall);
+    // 側了多少：0 是正臉（下限沒有作用），1 是鼻翼距離只剩下限的三分之二以下
+    const turned = clamp((noseW / alaW - 1) * 2, 0, 1);
     for (const i of [64, 294]) move(P(i), 0.6 * noseW, inward(P(i)), amount("nose") * 0.14 * noseW);
     move(P(2), 0.8 * noseW, v, amount("noseLen") * 0.12 * noseW);
-    scale(P(4), 0.95 * noseW, 1.1 * noseW, amount("noseSize") * 0.18);
+    // 鼻子大小：正臉以鼻尖為中心。側臉的鼻尖在輪廓最外面，以它為中心的話鼻尖不會動、只是把周圍的背景拉過來；
+    // 所以側臉時中心沿兩眼連線的方向移回兩個鼻翼中間（鼻子貼著臉的地方），鼻尖才會跟著縮回來或凸出去
+    const noseC = along(P(4), u, dot(sub(mid(P(64), P(294)), P(4)), u) * turned);
+    scale(noseC, 0.95 * noseW, 1.1 * noseW, amount("noseSize") * 0.18);
     // 瘦鼻樑：以鼻樑為軸往中間夾，從兩眼之間到鼻樑下段，鼻尖不動
     pinch(lerp(P(197), P(4), -0.6), lerp(P(197), P(4), 0.5), 0.6 * noseW, -amount("bridge") * 0.44, 0.3 * noseW, 0.3 * noseW);
     move(P(1), 0.45 * noseW, up, amount("noseTip") * 0.08 * noseW);
