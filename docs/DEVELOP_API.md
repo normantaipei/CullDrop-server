@@ -50,3 +50,11 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 `server/tests/develop_deltae.py`：合成測試圖 + `develop_recipe.json`，伺服器的結果和 app（`CulldropCoreChecks --develop`）做的 `develop_ref.jpg` 比 ΔE2000。
 標準：1600px 平均 ≤ 2.0、縮 ¼ 後 p99 ≤ 4。smoke 會跑。app 的管線改了要重做參考圖（做法寫在腳本開頭）。
+
+`server/tests/develop_deltae_real.py`：真實照片版。照片不進 repo（公開），放 `server/tests/real/`（已 gitignore）或 `CULLDROP_REAL_DELTAE` 指的資料夾，每組 `<名>.jpg`、`<名>.recipe.json`、`<名>.app.jpg`。沒有就略過，有就 smoke 一起檢查。
+
+管線 v2（2026-12-19）：自然飽和度改成照 app 的 CIVibrance 實測擬合（灰點用 RGB 平均、依色相加權，膚色少加、藍綠多加）；色溫色調重新擬合（`TINT_SCALE` 3.6、暖色溫補洋紅 `WARM_TINT`）。
+
+## 存檔驗證
+
+`POST /api/share/{key}/develop/{photo}` 的 `recipe.crop` 若有，必須是物件：`quarter` 整數、`angle` 數字或 null、`x y w h` 是 0–1 的數字且 `w,h > 0`、`x+w ≤ 1`、`y+h ≤ 1`；不合就 400「裁切範圍不正確」（三語）。app 送的裁切本來就在範圍內，舊版不受影響。

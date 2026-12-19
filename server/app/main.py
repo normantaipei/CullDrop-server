@@ -2122,11 +2122,14 @@ def export_json(key: str, job: str, album_id: int, data: dict) -> dict:
 
 
 def _export_load(con, key: str, job: str):
-    a, _, title = share_view(con, key)
+    a, visible, title = share_view(con, key)
     if not re.fullmatch(r"[0-9a-f]{16}", job) or not export_path(job).exists():
         raise HTTPException(404, "沒有這個打包工作")
     data = json.loads(export_path(job).read_text())
     if data["album"] != a["id"]:
+        raise HTTPException(404, "沒有這個打包工作")
+    # 人物連結只看得到自己的照片：別的連結（整本相簿）開的工作 id 不能拿來查進度或下載
+    if visible is not None and any(e["id"] not in visible for e in data["entries"]):
         raise HTTPException(404, "沒有這個打包工作")
     return a, title, data
 
@@ -2872,6 +2875,8 @@ async def develop_save(key: str, photo_id: str, request: Request, authorization:
     recipe = body.get("recipe")
     if not isinstance(recipe, dict):
         raise HTTPException(400, "調色資料格式錯誤")
+    if not dev_render.crop_ok(recipe.get("crop")):
+        raise HTTPException(400, "裁切範圍不正確")
     with db() as con:
         a = develop_photo(con, key, photo_id)
         develop_add(con, a["id"], photo_id, device, "edit", None, recipe)

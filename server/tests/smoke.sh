@@ -679,6 +679,12 @@ chk "$(dv "{\"commit\":\"$D1\"}" $DU/restore | j '(len(d["commits"]), d["commits
 chk "$(dv '{"commit":null}' $DU/restore | j '(len(d["commits"]), d["commits"][0]["recipe"])')" "(4, {})" "restore to the original = an empty recipe"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"commit":"000000000000"}' $DU/restore)" 404 "unknown commit → 404"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":[1,2]}' $DU)" 400 "a recipe must be an object"
+for bc in '{"w":1.5,"h":1}' '{"x":0,"y":0,"w":0,"h":1}' '{"x":-0.2,"y":0,"w":0.5,"h":0.5}' '{"quarter":"a"}' '{"x":0.6,"y":0,"w":0.6,"h":1}' '[1]'; do
+  chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "{\"recipe\":{\"crop\":$bc}}" $DU)" 400 "bad crop $bc → 400"
+done
+chk "$(curl -s -H "$T" -H 'Accept-Language: ja' -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"w":2}}}' $DU | j 'd["detail"]')" "切り抜き範囲が正しくありません" "bad crop message is translated"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":1,"angle":2.5,"x":0.1,"y":0.1,"w":0.8,"h":0.8}}}' $DU)" 200 "a valid crop saves"
+dv '{"commit":null}' $DU/restore > /dev/null
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/share/nokey/develop/$RP)" 404 "unknown share key → 404"
 chk "$(curl -s -H "$T" $DU | j 'd["commits"][0]["device"] != ""')" True "the commit records which device saved it"
 chk "$(curl -s $B/api/share/$RK | j '[p.get("develop") for p in d["photos"] if p["id"] == "'$RP'"]')" "[None]" "restored to the original: not marked as colour-edited"
@@ -704,6 +710,9 @@ chk "$(curl -s $B/api/share/$RK | j '[(p.get("look") != "'$LK'", p.get("look_rea
 
 echo "— 網頁調色（伺服器算圖）：ΔE 回歸、不用 token 查狀態、排隊、下載、打包"
 chk "$($PY server/tests/develop_deltae.py | j 'd["ok"]')" True "server render vs app reference: 1600px mean ΔE2000 ≤ 2, ¼ p99 ≤ 4"
+REALDE=$($PY server/tests/develop_deltae_real.py | j 'd["ok"]')
+if [ "$REALDE" = "None" ]; then echo "  (skip) real-photo ΔE: no fixtures in server/tests/real/"
+else chk "$REALDE" True "real photos vs app reference: mean ΔE2000 ≤ 2, ¼ p99 ≤ 4"; fi
 RR=$B/api/share/$RK/render/$RP
 waitdone() { for i in $(seq 1 60); do s=$(curl -s $1 | j "$2"); [ "$s" = "${3:-done}" ] && break; sleep 0.5; done; echo $s; }
 dv '{"commit":null}' $DU/restore >/dev/null
@@ -845,6 +854,10 @@ chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$QK/look/$LQ/p/$QP2)" 200
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$QPK/look/$LQ/p/$QP2)" 404 "look preview: person link can't see someone else's"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$QK2/look/$LQ/p/$QP2)" 404 "look preview: another album's key can't see it"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -X POST --data-binary @$TMP/look.jpg "$B/api/share/$QPK/look/$QP2?develop=$DQ&retouch=")" 404 "look upload via a person link for someone else's photo → 404"
+QEJ=$(curl -s -X POST $B/api/share/$QK/export | j 'd["job"]')
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QK/export/$QEJ)" 200 "whole-album export job via the album key"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QPK/export/$QEJ)" 404 "person link can't read a whole-album export job"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QPK/export/$QEJ/zip)" 404 "…nor download its zip"
 
 echo "— QA 補測：容量與狀態"
 chk "$(curl -s $B/healthz | j '(d["ok"], type(d["free_gb"]).__name__)')" "(True, 'float')" "healthz without token"

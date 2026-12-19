@@ -185,7 +185,9 @@ BRADFORD = np.array([[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.03
 
 # 1 單位色調在 uv 法向量上的位移（×1e-4）。用 app 的 r3_wb（5000K / +10）在三張真實照片上掃出來：
 # 3.0 時相簿6第8張 mean ΔE 2.03，4.5 時 1.73（人像 1.04、夜景 0.76），取 4.5
-TINT_SCALE = 4.5
+# v2：色溫和色調分開掃（相簿6第8張，T7200／T4800／tint 12 各一張 app 參考）後改成 3.6，另加 WARM_TINT
+TINT_SCALE = 3.6
+WARM_TINT = 14.0
 
 
 def white_xyz(t, tint):
@@ -200,7 +202,9 @@ def white_xyz(t, tint):
     if nv > 0:
         nu, nv = -nu, -nv
     # 方向用 app 的 neutral→wb 兩張圖反推矩陣校過（poc/fit_wb.py）：CoreImage 的 tint 正值在這個法向量的反方向
-    u, v = u - nu * tint * 1e-4 * TINT_SCALE, v - nv * tint * 1e-4 * TINT_SCALE
+    # 色溫低於 6500 時 CoreImage 會比黑體軌跡多偏一點洋紅（T4800 實測），用等效色調補上
+    off = tint * TINT_SCALE + WARM_TINT * max(0.0, 6500 - float(t)) / 1700
+    u, v = u - nu * off * 1e-4, v - nv * off * 1e-4
     x, y = 3 * u / (2 * u - 8 * v + 4), 2 * v / (2 * u - 8 * v + 4)
     return np.array([x / y, 1.0, (1 - x - y) / y])
 
@@ -218,7 +222,13 @@ def ramp(l, lo, hi):
     return t * t * (3 - 2 * t)
 
 
-VERSION = 1  # 渲染演算法版本：改了會讓畫面不同的地方就加一，快取會跟著失效
+# 鮮豔度依色相的權重（對 app 的 CIVibrance 實測擬合；色相是 sRGB HSL 的度數）
+VIB_HUE = (np.array([0, 15, 30, 45, 60, 120, 150, 180, 210, 240, 270, 300, 330, 345, 360], np.float32),
+           np.array([.2, .22, .3, .5, .75, .72, .75, .95, .9, .9, .78, .65, .22, .2, .2], np.float32))
+
+VIB_GAIN = 1.55
+
+VERSION = 2  # 渲染演算法版本：改了會讓畫面不同的地方就加一，快取會跟著失效
 SKIPPABLE = ("clarity", "dehaze", "glow", "vignette", "sharpen", "luminanceNoise", "colorNoise")
 RAW_ONLY = ("temperature", "tint", "sharpen", "luminanceNoise", "colorNoise")
 
@@ -247,6 +257,29 @@ def effective(recipe: dict) -> dict:
         b.pop("temperature", None)
         b.pop("tint", None)
     return b
+
+
+def crop_ok(crop) -> bool:
+    """存檔時檢查 DevelopCrop：quarter 是整數、angle 是有限數字、x/y/w/h 是 0..1 且框在畫面內、寬高大於 0。
+    沒有 crop（null）也算對。容許一點浮點誤差。"""
+    if crop is None:
+        return True
+    if not isinstance(crop, dict):
+        return False
+    q = crop.get("quarter", 0)
+    if isinstance(q, bool) or not isinstance(q, int):
+        return False
+    vals = {}
+    for k, d in (("angle", 0), ("x", 0), ("y", 0), ("w", 1), ("h", 1)):
+        v = crop.get(k, d)
+        if v is None and k == "angle":
+            v = 0
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return False
+        vals[k] = float(v)
+    e = 1e-6
+    x, y, w, h = vals["x"], vals["y"], vals["w"], vals["h"]
+    return x >= -e and y >= -e and w > e and h > e and x + w <= 1 + e and y + h <= 1 + e
 
 
 def geometry(img: Image.Image, crop: dict | None) -> Image.Image:
@@ -362,11 +395,18 @@ def render(img: Image.Image, recipe: dict, timings: dict | None = None, lb=None,
 
     t0 = time.perf_counter()
     vib, sat = b.get("vibrance", 0) / 100, b.get("saturation", 0) / 100
-    if vib:  # CIVibrance 的近似：越不飽和的顏色加越多
-        y = (lin @ LUMA)[..., None]
-        mx, mn = lin.max(-1, keepdims=True), lin.min(-1, keepdims=True)
-        sat_now = np.clip((mx - mn) / np.maximum(mx, 1e-6), 0, 1)
-        lin = y + (lin - y) * (1 + vib * (1 - sat_now))
+    if vib:  # CIVibrance 的近似（對 app 實測擬合）：以 RGB 平均為灰點，越不飽和加越多；負值幾乎均勻
+        g = lin.mean(-1, keepdims=True)
+        if vib > 0:
+            s = linear_to_srgb(np.clip(lin, 0, 1))
+            mx = s.max(-1, keepdims=True)
+            r = (mx - s.min(-1, keepdims=True)) / np.maximum(mx, 1e-4)  # 0..1，已經很飽和的少加
+            h = rgb_to_hsl(s[..., 0], s[..., 1], s[..., 2])[0][..., None]
+            w = np.interp(h, VIB_HUE[0], VIB_HUE[1]).astype(np.float32)  # 膚色（紅橙）少加，藍最多
+            k = 1 + VIB_GAIN * vib * w * np.clip(1 - 1.6 * np.maximum(r - 0.4, 0), 0.1, 1)
+        else:
+            k = np.float32(1 + 0.645 * vib)
+        lin = g + (lin - g) * k
     if sat:
         y = (lin @ LUMA)[..., None]
         lin = y + (lin - y) * np.float32(1 + sat)
