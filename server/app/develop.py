@@ -1,6 +1,7 @@
 """伺服器端調色渲染：用 PIL + numpy 照 app 的 DevelopPipeline 重做一份 JPG 調色（返圖頁的調色版下載用）。
 
-來源一律是 JPG（有修容就用修容後的）。做的項目：曝光、色溫/色調（近似，只有 source=image 的紀錄）、
+來源一律是 JPG（有修容就用修容後的）。做的項目：曝光、色溫/色調（近似，只有 source=image 的紀錄；
+對著 RAW 調的紀錄改成照 app 傳上來的預覽校正，見 match_look）、
 亮部/陰影（模糊明暗遮罩）、對比/白色/黑色、點曲線、鮮豔度（近似）、飽和度、混色器、色輪、裁切（含旋轉/拉直）。
 清晰度、去朦朧、光暈、暈影、降噪、銳利化、遮罩不做，analyze() 會列在 skipped 裡給前端提示。
 
@@ -238,12 +239,13 @@ def is_raw(recipe: dict) -> bool:
     return recipe.get("source") != "image"
 
 
-def analyze(recipe: dict) -> dict:
-    """伺服器只照 JPG 做：回傳這份紀錄裡哪些項目在網頁上不會套用，給返圖頁提示"""
+def analyze(recipe: dict, matched: bool = False) -> dict:
+    """伺服器只照 JPG 做：回傳這份紀錄裡哪些項目在網頁上不會套用，給返圖頁提示。
+    matched：有 app 的預覽可以校正（match_look），RAW 的色溫 / 色調就不算沒套用"""
     b = recipe.get("basic", {}) or {}
     raw = is_raw(recipe)
     skipped = [k for k in SKIPPABLE if b.get(k)]
-    if raw:
+    if raw and not matched:
         skipped += [k for k in ("temperature", "tint") if b.get(k, 6500 if k == "temperature" else 0) not in (0, 6500)]
     if recipe.get("masks"):
         skipped.append("masks")
@@ -323,6 +325,9 @@ def zone_mask(img: Image.Image, b: dict, work_edge: int = 1024) -> Image.Image |
 
 
 def _exposure_wb(lin, b):
+    m = b.get("_matrix")
+    if m is not None:   # 照 app 預覽校正出來的白平衡、曝光、飽和度差（match_look）
+        lin = np.maximum(lin @ np.asarray(m, np.float32).T, 0)
     ev = b.get("exposure", 0)
     if ev:
         lin *= np.float32(2 ** ev)
@@ -332,15 +337,26 @@ def _exposure_wb(lin, b):
     return lin
 
 
-def render_file(src: str, recipe: dict, outputs: list, strip: int = 128) -> dict:
+def render_file(src: str, recipe: dict, outputs: list, strip: int = 128, reference: str | None = None) -> dict:
     """正式用：讀 JPG（照 EXIF 轉正）→ 裁切 → 分條調色 → 存檔。outputs = [(路徑, 長邊或 0, quality)]。
-    分條處理讓 60MP 也只要幾百 MB；回傳耗時。"""
+    分條處理讓 60MP 也只要幾百 MB；回傳耗時。
+    reference：app 傳上來的同一份編輯的預覽。對著 RAW 調的紀錄會照它校正白平衡和曝光（match_look）。"""
     t0 = time.perf_counter()
     img = Image.open(src)
     img.draft("RGB", img.size)
     img = ImageOps.exif_transpose(img).convert("RGB")
     img = geometry(img, recipe.get("crop"))
     b = effective(recipe)
+    matched = False
+    if reference and is_raw(recipe):
+        try:
+            with Image.open(reference) as ref:
+                m = match_look(img, recipe, ref.convert("RGB"), b)
+        except Exception:
+            m = None
+        if m:
+            b.update(m)
+            matched = True
     mask = zone_mask(img, b)
     W, H = img.size
     out = Image.new("RGB", (W, H))
@@ -355,7 +371,109 @@ def render_file(src: str, recipe: dict, outputs: list, strip: int = 128) -> dict
             o = out.copy()
             o.thumbnail((edge, edge), Image.LANCZOS)
         o.save(path, "JPEG", quality=q)
-    return {"size": [W, H], "seconds": round(time.perf_counter() - t0, 2)}
+    return {"size": [W, H], "seconds": round(time.perf_counter() - t0, 2), "matched": matched}
+
+
+# ---------- 照 app 的預覽校正 ----------
+# 對著 RAW 調的紀錄，伺服器只有相機的 JPG 可以當底：RAW 的色溫 / 色調是絕對值（K），不知道拍攝當下是多少就換算不了，
+# RAW 解出來的亮度、飽和度和相機 JPG 也不一樣。硬套的結果可以差很遠（室內黃光拍的、在 app 把色溫拉回來的，網頁上還是一片黃又過曝）。
+# app 存檔時會傳一張自己算好的預覽（look，長邊 2048），那就是正確答案：拿它當目標，
+# 找一個 3×3 的矩陣（線性空間、最前面乘：對角線是白平衡 + 曝光，其餘是飽和度和色偏）讓伺服器的結果最接近它，
+# 再用每個色版一條輸出曲線補剩下的影調差。
+# 兩張圖不保證對齊到像素（RAW 解碼的邊界、鏡頭校正、修容），所以都縮小、再合併成大格子比平均。
+
+MATCH_EDGE = 256      # 校正時算圖的長邊
+MATCH_POOL = 4        # 幾乘幾個像素合成一格再比
+MATCH_GAIN = 3.0      # 白平衡 + 曝光最多調幾檔（EV）
+
+
+def _pooled(img: Image.Image) -> np.ndarray:
+    a = np.asarray(img, np.float32)
+    h, w = a.shape[0] // MATCH_POOL * MATCH_POOL, a.shape[1] // MATCH_POOL * MATCH_POOL
+    return a[:h, :w].reshape(h // MATCH_POOL, MATCH_POOL, w // MATCH_POOL, MATCH_POOL, 3).mean((1, 3))
+
+
+def _least_squares(residual, x, step=0.05, rounds=12, limit=None):
+    """Levenberg–Marquardt，導數用差分。未知數只有幾個、一次算圖幾毫秒，不值得為這個多裝 scipy"""
+    n = len(x)
+    r = residual(x)
+    err, lam = float(r @ r), 1e-2
+    for _ in range(rounds):
+        J = np.stack([(residual(x + np.eye(n)[i] * step) - r) / step for i in range(n)], 1)
+        A, g = J.T @ J, J.T @ r
+        gained = 0.0
+        for _ in range(6):
+            try:
+                d = np.linalg.solve(A + lam * np.diag(np.diag(A) + 1e-6), -g)
+            except np.linalg.LinAlgError:
+                break
+            x2 = x + np.clip(d, -1.5, 1.5)
+            if limit is not None:
+                x2 = np.clip(x2, -limit, limit)
+            r2 = residual(x2)
+            e2 = float(r2 @ r2)
+            if e2 < err:
+                gained, x, r, err, lam = err - e2, x2, r2, e2, lam / 3
+                break
+            lam *= 4
+        if gained <= 1e-4 * err:
+            break
+    return x, err
+
+
+def match_look(img: Image.Image, recipe: dict, reference: Image.Image, basic: dict | None = None) -> dict | None:
+    """img：轉正、裁切好的來源；reference：app 的預覽。回傳要併進 basic 的 {"_matrix": 3×3, "_curve": 3 條 256 格的表}；
+    比例對不上（不是同一份裁切）或圖太小就回 None，不校正。"""
+    b = dict(effective(recipe) if basic is None else basic)
+    b.pop("_matrix", None)
+    b.pop("_curve", None)
+    W, H = img.size
+    rw, rh = reference.size
+    if min(W, H) < 64 or min(rw, rh) < 64 or abs(W / H - rw / rh) > 0.02 * (W / H):
+        return None
+    small = img.copy()
+    small.thumbnail((MATCH_EDGE, MATCH_EDGE), Image.BOX)
+    target = _pooled(reference.resize(small.size, Image.BOX))
+    # 過曝、死黑的格子資訊是壞的（怎麼調都對不上），比重放低
+    weight = np.where((target.max(-1) > 250) | (target.max(-1) < 4), 0.2, 1.0).astype(np.float32)[..., None]
+
+    def shot(matrix):
+        return render(small, recipe, basic=dict(b, _matrix=matrix), geometry_done=True)
+
+    def miss(matrix):
+        return ((_pooled(shot(matrix)) - target) * weight).ravel()
+
+    # 第一步：R、G、B 各差幾檔（白平衡 + 曝光）。差得遠的時候先把大方向找對，矩陣才收斂得到好的地方
+    ev, _ = _least_squares(lambda x: miss(np.diag(np.exp2(x))), np.zeros(3), limit=MATCH_GAIN)
+    gains = np.exp2(ev)
+    # 第二步：整個矩陣（相對於增益的偏移）。每一列的非對角項限制在 ±0.6，不讓它為了湊數字把顏色翻掉
+    def matrix_of(x):
+        return (np.eye(3) + np.clip(x.reshape(3, 3), -0.6, 0.6)) * gains[None, :]
+    mx, _ = _least_squares(lambda x: miss(matrix_of(x)), np.zeros(9), step=0.02)
+    matrix = matrix_of(mx).astype(np.float32)
+
+    # 剩下的影調差：每個色版「伺服器算出來的值 → app 的值」的對照表。相機 JPG 和 RAW 解出來的反差不一樣，矩陣補不了
+    out = np.asarray(shot(matrix), np.float32)
+    ref = np.asarray(reference.resize(small.size, Image.BOX), np.float32)
+    curve = []
+    for c in range(3):
+        sv, rv = out[..., c].ravel(), ref[..., c].ravel()
+        idx = np.clip(np.digitize(sv, np.linspace(0, 255, 25)) - 1, 0, 23)
+        count = np.bincount(idx, minlength=24).astype(np.float64)
+        mean_s = np.bincount(idx, sv, 24) / np.maximum(count, 1)
+        mean_r = np.bincount(idx, rv, 24) / np.maximum(count, 1)
+        ok = count >= max(20, sv.size * 0.002)        # 樣本太少的格子不信
+        if ok.sum() < 3:
+            curve.append(np.arange(256, dtype=np.uint8))
+            continue
+        xs, ys = mean_s[ok], np.maximum.accumulate(mean_r[ok])   # 單調：不讓亮的變得比暗的暗
+        lut = np.interp(np.arange(256), xs, ys)
+        # 頭尾沒樣本的地方照最近那一格的差平移，不外插出奇怪的斜率
+        lo, hi = int(xs[0]), int(xs[-1])
+        lut[:lo] = np.arange(lo) + (ys[0] - xs[0])
+        lut[hi + 1:] = np.arange(hi + 1, 256) + (ys[-1] - xs[-1])
+        curve.append((np.maximum.accumulate(np.clip(lut, 0, 255)) + 0.5).astype(np.uint8))
+    return {"_matrix": matrix, "_curve": curve}
 
 
 def render(img: Image.Image, recipe: dict, timings: dict | None = None, lb=None, basic=None, geometry_done=False) -> Image.Image:
@@ -421,7 +539,11 @@ def render(img: Image.Image, recipe: dict, timings: dict | None = None, lb=None,
     else:
         out = np.clip(linear_to_srgb(lin), 0, 1)
     timings["mix_grade"] = time.perf_counter() - t0
-    return Image.fromarray((out * 255 + 0.5).astype(np.uint8))
+    px = (out * 255 + 0.5).astype(np.uint8)
+    curve = b.get("_curve")
+    if curve is not None:   # 校正後剩下的影調差（match_look）
+        px = np.stack([curve[i][px[..., i]] for i in range(3)], -1)
+    return Image.fromarray(px)
 
 
 def main(argv=None):
@@ -431,6 +553,7 @@ def main(argv=None):
     ap.add_argument("--recipe", required=True)
     ap.add_argument("--max", type=int, default=0)
     ap.add_argument("--strip", type=int, default=0, help="分條處理（列數），量全尺寸記憶體用；有亮部/陰影時不能分條")
+    ap.add_argument("--reference", help="app 的預覽：對著 RAW 調的紀錄照它校正白平衡和曝光")
     a = ap.parse_args(argv)
     recipe = json.load(open(a.recipe))
     t0 = time.perf_counter()
@@ -444,7 +567,7 @@ def main(argv=None):
     t1 = time.perf_counter()
     if a.strip:  # 走正式的 render_file（分條＋縮小遮罩），量全尺寸時間與記憶體
         del img
-        info = render_file(a.src, recipe, [(a.out, a.max, 95)], a.strip)
+        info = render_file(a.src, recipe, [(a.out, a.max, 95)], a.strip, reference=a.reference)
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
         print(json.dumps({**info, "load_s": round(t_load, 2), "total_s": round(time.perf_counter() - t0, 2), "peak_rss_mb": round(rss)}))
         return

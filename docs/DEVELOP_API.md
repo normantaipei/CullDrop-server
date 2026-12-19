@@ -16,9 +16,17 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 - 沒調色的照片：`{"photo_id", "develop": null, "state": "none"}`；對它 POST → 404「這張照片沒有調色」。
 - 有修容的照片，調色版是做在修容後的圖上（和 app 一樣）；`look` 和相簿 JSON 裡的 `look` 是同一個值，配方或修容改了就換。
-- 相簿 JSON（`GET /api/share/{key}`）裡調色版做好的照片多 `"render_ready": true`。
+- 相簿 JSON（`GET /api/share/{key}`）裡調色版做好的照片多 `"render_ready": true` 和 `"render_v": "<tag>"`。
 - `skipped`：網頁版做不到、這張照片又有用到的項目，前端拿來提示「這些效果要在 app 看」。可能的值：
   `clarity` `dehaze` `glow` `vignette` `sharpen` `luminanceNoise` `colorNoise` `masks`；配方來源是 RAW（`source: "raw"`）時還有 `temperature` `tint`（RAW 的白平衡伺服器做不到，用原本的 JPG 當底）。
+- **對著 RAW 調的紀錄（`source: "raw"`）照 app 的預覽校正**：伺服器只有相機的 JPG 可以當底，RAW 的色溫是絕對值（K）、換算不了，
+  RAW 解出來的亮度和飽和度也和相機 JPG 不一樣；硬套的話室內黃光拍、在 app 把色溫拉回來的照片，網頁上會一片黃又過曝。
+  app 存檔時會傳自己算好的預覽（`look`，長邊 2048），有這張就拿它當目標：找一個線性空間的 3×3 矩陣（白平衡 + 曝光 + 飽和度）
+  和每個色版一條輸出曲線，讓伺服器的結果最接近它，再套到全尺寸（`develop.match_look`）。這時 `skipped` 不會有 `temperature` `tint`。
+  沒有預覽（舊版 app、還沒傳上來）就照舊跳過白平衡。
+- `tag`：這一份調色版的版本標記，`v<管線版本>`，有照 app 的預覽校正過再加 `m`（例 `v2m`）。`urls` 和相簿 JSON 的 `render_v` 都帶著它（`?v=`）：
+  預覽比調色版晚到時標記會變，沒校正的那一份（和瀏覽器快取的）不會再被用到，`state` 回到 `none`，下次要的時候重做。
+- 返圖頁：有 app 預覽的照片，大圖直接顯示預覽（app 算的，顏色一定對，也不用等）；伺服器的調色版只給下載用。沒有預覽的照片大圖才用調色版。
 - `reason`（failed 時）：`source_missing`（原圖不見了）`too_large` `out_of_memory` `decode_failed` `render_failed`。失敗記錄留 1 小時，之後 GET 會回 `none`，可以再 POST。
 
 ## 圖檔
@@ -44,7 +52,7 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 | `CULLDROP_RENDER_CACHE_GB` | 20 | 調色版快取上限，超過從最久沒用的刪到 90% |
 | `CULLDROP_RENDER_CACHE_DAYS` | 30 | 超過這麼久沒人看的刪掉 |
 
-打包工作記錄留 24 小時。快取的 key 是 `photo + album + look + 管線版本`，管線（`server/app/develop.py` 的 `VERSION`）改了就整批重算。
+打包工作記錄留 24 小時。快取的 key 是 `photo + album + look + tag（管線版本、有沒有校正）`，管線（`server/app/develop.py` 的 `VERSION`）改了就整批重算。
 
 ## 和 app 的差距（回歸測試）
 

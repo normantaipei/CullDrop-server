@@ -25,7 +25,8 @@
     return rows;
   }
 
-  // app 傳上來的調色預覽（look）有 t/s 縮圖、寬高是裁切後的；格子用它，大圖和下載用伺服器的調色版（render）
+  // app 傳上來的調色預覽（look）有 p（長邊 2048）和 t/s 縮圖、寬高是裁切後的，是 app 自己算的、顏色一定對：格子和大圖都用它。
+  // 伺服器的調色版（render）是照配方另外算的全尺寸，下載用；沒有 look 的照片大圖才用它
   const hasLook = (p) => !!(p.develop && p.look && p.look_ready);
   function ratio(p) {
     if (hasLook(p) && p.look_w && p.look_h) return p.look_w / p.look_h;
@@ -36,7 +37,9 @@
     return p.retouch && !original && kind !== "raw" ? `/media/${key}/retouch/${p.retouch}/${kind}/${p.id}` : `/media/${key}/${kind}/${p.id}`;
   }
   const thumb = (p, kind) => hasLook(p) ? `/media/${key}/look/${p.look}/${kind}/${p.id}` : media(p, kind);
-  const renderUrl = (p, kind) => `/media/${key}/render/${p.look}/${kind}/${p.id}`;
+  const lookUrl = (p) => `/media/${key}/look/${p.look}/p/${p.id}`;
+  // ?v=：調色版重做過（管線改版、照 app 的預覽校正過）網址就不一樣，瀏覽器不會拿舊的快取
+  const renderUrl = (p, kind) => `/media/${key}/render/${p.look}/${kind}/${p.id}${p.render_v ? "?v=" + p.render_v : ""}`;
 
   // 伺服器的調色版：GET 只查、POST 排隊。同時只算一張，所以要排隊等、每 1.5 秒問一次
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -46,7 +49,7 @@
     if (!r.ok) throw new Error(r.status);
     const s = await r.json();
     if (s.look) p.look = s.look;
-    if (s.state === "done") p.render_ready = true;
+    if (s.state === "done") { p.render_ready = true; if (s.tag) p.render_v = s.tag; }
     renders.set(p.id, s);
     return s;
   }
@@ -212,15 +215,18 @@
   function applyRender(p, s) {
     if (visible[cur] !== p || lbOriginal) return;
     const pending = s.state === "queued" || s.state === "rendering";
+    const exact = hasLook(p);    // 畫面上已經是 app 算的那一張：伺服器的調色版只管下載
     if (s.state === "done" && s.urls) {
-      if (!lbImg.src.endsWith(s.urls.p)) lbImg.src = s.urls.p;
+      if (!exact && !lbImg.src.endsWith(s.urls.p)) lbImg.src = s.urls.p;
       lbDl.href = s.urls.o;
-      setNote(s.skipped && s.skipped.length ? skippedText(s.skipped) : "");
+      const list = s.skipped && s.skipped.length ? s.skipped.map(k => t(skippedNames[k] || k)).join(t("、")) : "";
+      setNote(!list ? "" : exact ? t("下載的調色版不含部分效果（{list}），完整的請在 app 輸出", { list }) : skippedText(s.skipped));
     } else if (pending) {
-      setNote(s.state === "queued" ? t("排隊等候調色…") : t("調色中…"));
+      setNote(exact ? "" : s.state === "queued" ? t("排隊等候調色…") : t("調色中…"));
     } else {
       lbDl.href = media(p, "o");
-      setNote(s.state === "failed" ? (p.retouch ? t("調色版做不出來，先顯示修容版") : t("調色版做不出來，先顯示原圖")) : "", true);
+      setNote(s.state !== "failed" ? "" : exact ? t("全尺寸的調色版做不出來，下載的會是沒調色的")
+        : p.retouch ? t("調色版做不出來，先顯示修容版") : t("調色版做不出來，先顯示原圖"), true);
     }
     if (pending) lbDl.setAttribute("aria-disabled", "true"); else lbDl.removeAttribute("aria-disabled");
     lbDl.classList.toggle("busy", pending);
@@ -231,7 +237,7 @@
     lbOriginal = !!original && !!(p.retouch || p.develop);
     const known = renders.get(p.id);
     const ready = p.develop && !lbOriginal && (p.render_ready || known?.state === "done");
-    lbImg.src = ready ? renderUrl(p, "p") : media(p, "p", lbOriginal);
+    lbImg.src = !lbOriginal && hasLook(p) ? lookUrl(p) : ready ? renderUrl(p, "p") : media(p, "p", lbOriginal);
     document.getElementById("lb-name").textContent = p.name;
     const info = [p.taken_at ? p.taken_at.slice(11, 16) : "", p.camera ? camName(p.camera) : "", p.stars ? "★".repeat(p.stars) : ""].filter(Boolean).join(" · ");
     document.getElementById("lb-info").textContent = info;

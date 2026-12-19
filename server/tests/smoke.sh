@@ -736,6 +736,40 @@ chk "$(curl -s -o /dev/null -w '%{http_code} %{content_type}' $B/media/$RK/rende
 chk "$(curl -s $B/api/share/$RK | j '[p.get("render_ready") for p in d["photos"] if p["id"] == "'$RP'"]')" "[True]" "the listing says the edited version is ready"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/render/$RL/x/$RP)" 404 "unknown kind → 404"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/nokey/render/$RP)" 404 "unknown share key → 404"
+# 對著 RAW 調的紀錄：伺服器只有相機的 JPG，RAW 的色溫換算不了。有 app 傳上來的預覽就照它校正（白平衡、曝光），沒有才照舊跳過
+dv '{"recipe":{"version":1,"source":"raw","basic":{"exposure":0.3,"temperature":3600,"tint":8,"clarity":20}}}' >/dev/null
+ML=$(curl -s $RR | j 'd["look"]')
+chk "$(curl -s $RR | j '(d["tag"], d["skipped"])')" "('v$($PY -c "import sys; sys.path.insert(0, 'server/app'); import develop; print(develop.VERSION)")', ['clarity', 'temperature', 'tint'])" "RAW recipe, no app preview: white balance is skipped"
+chk "$(curl -s -X POST $RR | j 'd["state"] in ("queued", "rendering", "done")')" True "…and it still renders (the old way)"
+chk "$(waitdone $RR 'd["state"]')" done "…to the end"
+curl -s -o $TMP/raw_plain.jpg "$B$(curl -s $RR | j 'd["urls"]["p"]')"
+# app 的預覽：同一張照片偏冷、亮一點（等於 app 用 RAW 把色溫拉回來的樣子）
+MSRC=$(curl -s $RU | j 'd["head"] if d["state"] else ""')
+if [ -n "$MSRC" ]; then curl -s -o $TMP/msrc.jpg $B/media/$RK/retouch/$MSRC/o/$RP; else cp $TMP/RT01.JPG $TMP/msrc.jpg; fi
+$PY -c "
+import numpy as np
+from PIL import Image
+a = np.asarray(Image.open('$TMP/msrc.jpg').convert('RGB'), np.float32) / 255
+lin = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4) * np.array([0.8, 1.15, 1.7], np.float32)
+out = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.clip(lin, 0, 1) ** (1 / 2.4) - 0.055)
+Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8)).save('$TMP/mlook.jpg', 'JPEG', quality=92)"
+MDH=$(curl -s -H "$T" $DU | j 'd["commits"][0]["id"]')
+chk "$(curl -s -H "$T" -X POST --data-binary @$TMP/mlook.jpg "$B/api/share/$RK/look/$RP?develop=$MDH&retouch=$MSRC" | j 'd["look"]')" "$ML" "the app uploads its preview of this edit"
+chk "$(curl -s $RR | j '(d["tag"][-1], d["skipped"], d["state"])')" "('m', ['clarity'], 'none')" "with the app preview: white balance is no longer skipped, and the uncalibrated render is not reused"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("render_ready") for p in d["photos"] if p["id"] == "'$RP'"]')" "[None]" "…the listing agrees"
+curl -s -o /dev/null -X POST $RR
+chk "$(waitdone $RR 'd["state"]')" done "calibrated render finishes"
+MURL=$(curl -s $RR | j 'd["urls"]["p"]')
+chk "$(echo $MURL | grep -c '?v=v.*m$')" 1 "its url carries the calibrated tag (so browsers don't show the cached uncalibrated one)"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("render_v", "")[-1:] for p in d["photos"] if p["id"] == "'$RP'"]')" "['m']" "…and the listing gives the same tag"
+curl -s -o $TMP/raw_match.jpg "$B$MURL"
+chk "$($PY -c "
+import numpy as np
+from PIL import Image
+ref = Image.open('$TMP/mlook.jpg').convert('RGB')
+d = lambda f: float(np.abs(np.asarray(Image.open(f).convert('RGB').resize((96, 64), Image.BOX), np.float32) - np.asarray(ref.resize((96, 64), Image.BOX), np.float32)).mean())
+plain, match = d('$TMP/raw_plain.jpg'), d('$TMP/raw_match.jpg')
+print(match < 4 and plain > 3 * match or (plain, match))")" True "calibrated render matches the app preview (uncalibrated one is far off)"
 EJ=$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')
 chk "${#EJ}" 16 "export makes a job"
 chk "$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')" "$EJ" "the same photos + edits = the same job"

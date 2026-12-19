@@ -1673,7 +1673,8 @@ def share_album(key: str):
             p["develop"] = True                # 在 app 調過色（app 的相簿上標示用）
             p["look"] = looks[p["id"]][0]      # 編輯後的預覽（app 用）：該用哪一份、傳上來了沒
             if render_path(a["id"], p["id"], p["look"], "o").exists():
-                p["render_ready"] = True       # 伺服器的調色版做好了（返圖頁用 /media/<key>/render/<look>/…）
+                p["render_ready"] = True       # 伺服器的調色版做好了（返圖頁用 /media/<key>/render/<look>/…?v=<render_v>）
+                p["render_v"] = render_tag(a["id"], p["id"], p["look"])
             if looks[p["id"]][1]:
                 p["look_ready"] = True
                 p["look_w"], p["look_h"] = looks[p["id"]][2], looks[p["id"]][3]
@@ -1813,8 +1814,20 @@ def render_dir() -> Path:
     return DATA_DIR / "render"
 
 
+def render_reference(album_id: int, photo_id: str, look: str) -> Optional[Path]:
+    """app 傳上來的同一份編輯的預覽（有才回傳）：對著 RAW 調的紀錄照它校正白平衡和曝光（develop.match_look）"""
+    path = look_path(album_id, photo_id, look, "p")
+    return path if path.exists() else None
+
+
+def render_tag(album_id: int, photo_id: str, look: str) -> str:
+    """調色版的版本標記：管線版本，有 app 的預覽可以校正再加 m。檔名和網址（?v=）都帶著它：
+    預覽比調色版晚到的話標記會變，之前沒校正的那一份（和瀏覽器快取的）就不會再被用到，下次要的時候重做。"""
+    return f"v{dev_render.VERSION}" + ("m" if render_reference(album_id, photo_id, look) else "")
+
+
 def render_base(album_id: int, photo_id: str, look: str) -> Path:
-    return render_dir() / photo_id[:2] / f"{photo_id}_{album_id}_{look}_v{dev_render.VERSION}"
+    return render_dir() / photo_id[:2] / f"{photo_id}_{album_id}_{look}_{render_tag(album_id, photo_id, look)}"
 
 
 def _sib(base: Path, suffix: str) -> Path:
@@ -1927,14 +1940,19 @@ def _run_job(base: Path, done: Path, work):
 
 
 def _render_work(album_id, photo_id, look, recipe, rtouch):
+    # 排隊的當下就決定：有沒有預覽可以校正、成品放哪（檔名帶著有沒有校正）。輪到的時候才看的話，中間預覽傳上來會對不上
+    reference = render_reference(album_id, photo_id, look)
+    paths = {k: render_path(album_id, photo_id, look, k) for k in RENDER_KINDS}
+
     def work():
         src = retouch_files(album_id, photo_id, rtouch[0], rtouch[1])["o"] if rtouch else original_path(photo_id)
         if not src.exists():
             raise FileNotFoundError(src)
-        tmps = {k: _sib(render_path(album_id, photo_id, look, k), ".tmp") for k in RENDER_KINDS}
-        dev_render.render_file(str(src), recipe, [(tmps[k], RENDER_KINDS[k], 92 if k == "o" else 88) for k in RENDER_KINDS])
+        tmps = {k: _sib(paths[k], ".tmp") for k in RENDER_KINDS}
+        dev_render.render_file(str(src), recipe, [(tmps[k], RENDER_KINDS[k], 92 if k == "o" else 88) for k in RENDER_KINDS],
+                               reference=str(reference) if reference else None)
         for k in ("p", "o"):                 # o 最後換上：o 在就代表整份做好了
-            os.replace(tmps[k], render_path(album_id, photo_id, look, k))
+            os.replace(tmps[k], paths[k])
     return work
 
 
@@ -1995,12 +2013,14 @@ def render_json(key: str, album_id: int, photo_id: str, info: Optional[dict]) ->
     if not info:
         return {"photo_id": photo_id, "develop": None, "state": "none"}
     st, reason = render_state(album_id, photo_id, info["look"])
+    tag = render_tag(album_id, photo_id, info["look"])
     out = {"photo_id": photo_id, "develop": info["develop"], "retouch": info["retouch"], "look": info["look"],
-           "version": dev_render.VERSION, "recipe": info["recipe"], **dev_render.analyze(info["recipe"]), "state": st}
+           "version": dev_render.VERSION, "tag": tag, "recipe": info["recipe"],
+           **dev_render.analyze(info["recipe"], matched=tag.endswith("m")), "state": st}
     if reason:
         out["reason"] = reason
     if st == "done":
-        out["urls"] = {k: f"/media/{key}/render/{info['look']}/{k}/{photo_id}" for k in RENDER_KINDS}
+        out["urls"] = {k: f"/media/{key}/render/{info['look']}/{k}/{photo_id}?v={tag}" for k in RENDER_KINDS}
     return out
 
 
