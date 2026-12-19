@@ -1,6 +1,6 @@
 #!/bin/zsh
 # 端到端 smoke test：起一個暫時的 Culldrop server，用 curl 跑完整情境。
-#   server/tests/smoke.sh [python 直譯器]   （需要 fastapi / uvicorn / Pillow；可用 server/.venv/bin/python）
+#   server/tests/smoke.sh [python 直譯器]   （需要 server/requirements.txt 裡的套件；可用 server/.venv/bin/python）
 set -u
 PY=${1:-python3}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)

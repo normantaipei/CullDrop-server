@@ -88,7 +88,9 @@ EOF
     fi
     sleep 1
   done
-  die "✘ 伺服器沒有回應，看 journalctl -u culldrop -n 50" "✘ The server isn't responding. See journalctl -u culldrop -n 50" "✘ サーバーが応答しません。journalctl -u culldrop -n 50 を確認してください"
+  # 紀錄直接印出來：從 Proxmox 主機用 install-lxc.sh 裝的時候，journalctl 要進 LXC 才看得到，在主機上跑是空的
+  journalctl -u culldrop -n 30 --no-pager >&2 || true
+  die "✘ 伺服器沒有回應，上面是它最後的紀錄（這台機器上：journalctl -u culldrop -n 50）" "✘ The server isn't responding. Its last log lines are above (on this machine: journalctl -u culldrop -n 50)" "✘ サーバーが応答しません。直前のログは上のとおりです(このマシンで: journalctl -u culldrop -n 50)"
 }
 
 main "$@"

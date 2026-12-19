@@ -80,7 +80,8 @@ main() {
   done
   [ -n "$online" ] || die "LXC $id 連不上網路，檢查 CT_NET（bridge、DHCP）" "LXC $id has no network. Check CT_NET (bridge, DHCP)." "LXC $id がネットワークに接続できません。CT_NET(ブリッジ、DHCP)を確認してください。"
 
-  pct exec "$id" -- bash -c "set -o pipefail; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates && curl -fsSL '$INSTALL_URL' | CULLDROP_LANG='$UI_LANG' CULLDROP_PUBLIC_URL='${CULLDROP_PUBLIC_URL:-}' CULLDROP_TRUSTED_PROXIES='${CULLDROP_TRUSTED_PROXIES:-}' CULLDROP_RETOUCH='${CULLDROP_RETOUCH:-}' CULLDROP_REF='${CULLDROP_REF:-}' bash"
+  pct exec "$id" -- bash -c "set -o pipefail; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates && curl -fsSL '$INSTALL_URL' | CULLDROP_LANG='$UI_LANG' CULLDROP_PUBLIC_URL='${CULLDROP_PUBLIC_URL:-}' CULLDROP_TRUSTED_PROXIES='${CULLDROP_TRUSTED_PROXIES:-}' CULLDROP_RETOUCH='${CULLDROP_RETOUCH:-}' CULLDROP_REF='${CULLDROP_REF:-}' bash" \
+    || die "安裝沒有完成。伺服器在 LXC 裡，紀錄要這樣看：pct exec $id -- journalctl -u culldrop -n 50" "The install didn't finish. The server runs inside the LXC, so read its log with: pct exec $id -- journalctl -u culldrop -n 50" "インストールが完了しませんでした。サーバーは LXC 内で動いているため、ログはこうして確認します: pct exec $id -- journalctl -u culldrop -n 50"
   echo "  $(t "進去看" "Open a shell" "シェルを開く")：pct enter $id"
 }
 
