@@ -31,12 +31,14 @@
     <button class="btn secondary" id="dl-cancel" hidden data-i18n="取消">取消</button>
   </div>
 </header>
+<div class="notice" id="notice" role="status" hidden></div>
 <main id="main"><div class="loading" data-i18n="讀取中…">讀取中…</div></main>
 <div class="lightbox" id="lightbox" hidden>
   <button class="lb-close" id="lb-close" data-i18n-label="關閉" aria-label="關閉">×</button>
   <button class="lb-nav lb-prev" id="lb-prev" data-i18n-label="上一張" aria-label="上一張">‹</button>
   <img id="lb-img" alt="">
   <button class="lb-nav lb-next" id="lb-next" data-i18n-label="下一張" aria-label="下一張">›</button>
+  <div class="lb-note" id="lb-note" role="status" hidden></div>
   <div class="lb-bar">
     <span id="lb-name"></span>
     <span id="lb-info"></span>
