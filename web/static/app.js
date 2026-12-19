@@ -25,11 +25,47 @@
     return rows;
   }
 
-  function ratio(p) { return p.w && p.h ? p.w / p.h : 1.5; }
+  // app 傳上來的調色預覽（look）有 t/s 縮圖、寬高是裁切後的；格子用它，大圖和下載用伺服器的調色版（render）
+  const hasLook = (p) => !!(p.develop && p.look && p.look_ready);
+  function ratio(p) {
+    if (hasLook(p) && p.look_w && p.look_h) return p.look_w / p.look_h;
+    return p.w && p.h ? p.w / p.h : 1.5;
+  }
   // 修過的照片（p.retouch = 現在用的那一筆紀錄）顯示修容後的版本；original 時一律給原圖
   function media(p, kind, original) {
     return p.retouch && !original && kind !== "raw" ? `/media/${key}/retouch/${p.retouch}/${kind}/${p.id}` : `/media/${key}/${kind}/${p.id}`;
   }
+  const thumb = (p, kind) => hasLook(p) ? `/media/${key}/look/${p.look}/${kind}/${p.id}` : media(p, kind);
+  const renderUrl = (p, kind) => `/media/${key}/render/${p.look}/${kind}/${p.id}`;
+
+  // 伺服器的調色版：GET 只查、POST 排隊。同時只算一張，所以要排隊等、每 1.5 秒問一次
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const renders = new Map();   // photo id → 最後一次查到的狀態
+  async function renderStatus(p, queue) {
+    const r = await fetch(`${api}/render/${p.id}`, queue ? { method: "POST" } : undefined);
+    if (!r.ok) throw new Error(r.status);
+    const s = await r.json();
+    if (s.look) p.look = s.look;
+    if (s.state === "done") p.render_ready = true;
+    renders.set(p.id, s);
+    return s;
+  }
+  /** 排隊並等到做好或失敗；alive() 變 false 就不等了（回最後的狀態） */
+  async function ensureRender(p, onState, alive = () => true) {
+    let s = await renderStatus(p, false);
+    if (s.state === "none") s = await renderStatus(p, true);
+    onState && onState(s);
+    while ((s.state === "queued" || s.state === "rendering") && alive()) {
+      await sleep(1500);
+      if (!alive()) break;
+      s = await renderStatus(p, false);
+      onState && onState(s);
+    }
+    return s;
+  }
+  const skippedNames = { clarity: "清晰度", dehaze: "去朦朧", glow: "光暈", vignette: "暗角", sharpen: "銳利化",
+    luminanceNoise: "明度雜訊", colorNoise: "色彩雜訊", masks: "局部調整", temperature: "色溫", tint: "色調" };
+  const skippedText = (list) => t("部分效果（{list}）要在 app 裡才看得到", { list: list.map(k => t(skippedNames[k] || k)).join(t("、")) });
   function camName(k) { return (album.cameras && album.cameras[k]) || (k ? k.slice(-6) : ""); }
 
   let renderedWidth = 0;
@@ -60,9 +96,9 @@
         for (const c of row.cells) {
           const p = list[c.i]; const idx = visible.push(p) - 1;
           const a = document.createElement("a");
-          a.className = "tile" + (p.retouch ? " retouched" : ""); a.href = media(p, "p"); a.style.width = c.w + "px"; a.style.height = row.h + "px";
+          a.className = "tile" + (p.retouch || p.develop ? " retouched" : ""); a.href = media(p, "p"); a.style.width = c.w + "px"; a.style.height = row.h + "px";
           const img = document.createElement("img"); img.loading = "lazy"; img.decoding = "async";
-          img.src = media(p, rowHeight() > 200 ? "t" : "s"); img.alt = "";
+          img.src = thumb(p, rowHeight() > 200 ? "t" : "s"); img.alt = "";
           img.onload = () => img.classList.add("ok");
           a.appendChild(img);
           a.onclick = (e) => { e.preventDefault(); openLightbox(idx); };
@@ -100,12 +136,23 @@
   const jpgName = (n) => /\.jpe?g$/i.test(n || "") ? n : `${(n || "photo").replace(/\.[^.]+$/, "")}.jpg`;
   const saveName = (p, original) => p.retouch && !original ? `${(p.name || "photo").replace(/\.[^.]+$/, "")}_retouch.jpg` : jpgName(p.name);
 
+  const editName = (n) => `${(n || "photo").replace(/\.[^.]+$/, "")}_edit.jpg`;
+  /** 要下載哪個檔：有調色就等伺服器的調色版做好（做不出來退回修容版／原圖） */
+  async function fileFor(p, original) {
+    if (p.develop && !original) {
+      const s = await ensureRender(p);
+      if (s.state === "done" && s.urls) return { url: s.urls.o, name: editName(p.name) };
+    }
+    return { url: media(p, "o", original), name: saveName(p, original) };
+  }
+
   async function fetchFiles(photos, onProgress, original) {
     const files = [];
     for (const p of photos) {
-      const r = await fetch(media(p, "o", original));
+      const f = await fileFor(p, original);
+      const r = await fetch(f.url);
       if (!r.ok) throw new Error(r.status);
-      files.push(new File([await r.blob()], saveName(p, original), { type: "image/jpeg" }));
+      files.push(new File([await r.blob()], f.name, { type: "image/jpeg" }));
       onProgress && onProgress(files.length);
     }
     return files;
@@ -136,8 +183,10 @@
   const lb = document.getElementById("lightbox"), lbImg = document.getElementById("lb-img");
   const lbDl = document.getElementById("lb-dl");
   const lbOrig = document.getElementById("lb-orig"), lbRetouch = document.getElementById("lb-retouch");
+  const lbNote = document.getElementById("lb-note");
   let cur = -1, lbFiles = null, lbBusy = false, lbOriginal = false;
   lbDl.addEventListener("click", async (e) => {
+    if (lbDl.getAttribute("aria-disabled") === "true") { e.preventDefault(); return; }   // 調色版還在做
     if (!canSaveToPhotos) return;
     e.preventDefault();
     if (lbBusy) return;
@@ -151,24 +200,56 @@
       }
       const r = await shareFiles(lbFiles);
       if (r === "needTap") { lbDl.textContent = t("點一下存到照片"); return; }
-      lbFiles = null; lbDl.textContent = t("存到照片");
+      lbFiles = null; lbDl.textContent = dlLabel(visible[cur]);
     } catch {
       lbBusy = false; lbFiles = null; lbDl.textContent = t("下載失敗，再試一次");
     }
   });
+  const showsEdit = (p) => p.develop && !lbOriginal && renders.get(p.id)?.state === "done";
+  const dlLabel = (p) => canSaveToPhotos ? t("存到照片") : showsEdit(p) ? t("下載調色版") : t("下載 JPG");
+  function setNote(text, warn) { lbNote.textContent = text || ""; lbNote.hidden = !text; lbNote.classList.toggle("warn", !!warn); }
+  // 調色版的狀態套到燈箱：做好換圖和下載、在做顯示進度、失敗退回修容版／原圖
+  function applyRender(p, s) {
+    if (visible[cur] !== p || lbOriginal) return;
+    const pending = s.state === "queued" || s.state === "rendering";
+    if (s.state === "done" && s.urls) {
+      if (!lbImg.src.endsWith(s.urls.p)) lbImg.src = s.urls.p;
+      lbDl.href = s.urls.o;
+      setNote(s.skipped && s.skipped.length ? skippedText(s.skipped) : "");
+    } else if (pending) {
+      setNote(s.state === "queued" ? t("排隊等候調色…") : t("調色中…"));
+    } else {
+      lbDl.href = media(p, "o");
+      setNote(s.state === "failed" ? (p.retouch ? t("調色版做不出來，先顯示修容版") : t("調色版做不出來，先顯示原圖")) : "", true);
+    }
+    if (pending) lbDl.setAttribute("aria-disabled", "true"); else lbDl.removeAttribute("aria-disabled");
+    lbDl.classList.toggle("busy", pending);
+    if (!lbBusy && !lbFiles) lbDl.textContent = pending ? t("調色中…") : dlLabel(p);
+  }
   function openLightbox(i, original) {
     cur = i; const p = visible[i];
-    lbOriginal = !!original && !!p.retouch;
-    lbImg.src = media(p, "p", lbOriginal);
+    lbOriginal = !!original && !!(p.retouch || p.develop);
+    const known = renders.get(p.id);
+    const ready = p.develop && !lbOriginal && (p.render_ready || known?.state === "done");
+    lbImg.src = ready ? renderUrl(p, "p") : media(p, "p", lbOriginal);
     document.getElementById("lb-name").textContent = p.name;
     const info = [p.taken_at ? p.taken_at.slice(11, 16) : "", p.camera ? camName(p.camera) : "", p.stars ? "★".repeat(p.stars) : ""].filter(Boolean).join(" · ");
     document.getElementById("lb-info").textContent = info;
-    lbDl.href = media(p, "o", lbOriginal);
-    lbOrig.hidden = !p.retouch; lbOrig.textContent = lbOriginal ? t("看修容版") : t("看原圖");
+    lbDl.href = ready ? renderUrl(p, "o") : media(p, "o", lbOriginal);
+    lbOrig.hidden = !(p.retouch || p.develop);
+    lbOrig.textContent = lbOriginal ? (p.develop ? t("看調色版") : t("看修容版")) : t("看原圖");
     lbRetouch.hidden = !(album.retouch && window.CulldropRetouch);
-    lbFiles = null; lbDl.textContent = canSaveToPhotos ? t("存到照片") : t("下載 JPG");
+    lbFiles = null; lbBusy = false;
+    lbDl.removeAttribute("aria-disabled"); lbDl.classList.remove("busy");
+    lbDl.textContent = canSaveToPhotos ? t("存到照片") : ready ? t("下載調色版") : t("下載 JPG");
+    setNote("");
     const raw = document.getElementById("lb-raw"); raw.hidden = !p.raw_name; raw.href = `/media/${key}/raw/${p.id}`;
     lb.hidden = false;
+    if (p.develop && !lbOriginal) {
+      if (known && known.look === p.look && (known.state === "done" || known.state === "failed")) applyRender(p, known);
+      else ensureRender(p, (s) => applyRender(p, s), () => visible[cur] === p && !lb.hidden && !lbOriginal)
+        .catch(() => applyRender(p, { state: "failed" }));
+    }
   }
   lbOrig.onclick = (e) => { e.preventDefault(); openLightbox(cur, !lbOriginal); };
   // 修容：存了新的一筆（或還原成原圖）就換成那一版，縮圖和燈箱一起更新
@@ -179,6 +260,8 @@
       onChange: (commit) => {
         if ((photo.retouch || null) === commit) return;
         photo.retouch = commit;
+        // 調色版做在修容後的圖上：修容換了，伺服器的 look 也換了，舊的調色版和 app 預覽都不能用
+        renders.delete(photo.id); photo.render_ready = false; photo.look_ready = false;
         render(); renderMenu();
         const i = visible.indexOf(photo);
         if (!lb.hidden && i >= 0) openLightbox(i);
@@ -203,7 +286,7 @@
   function renderMenu() {
     const raws = album.photos.filter(p => p.raw_name);
     // ZIP 裡修過的照片原圖和 _retouch.jpg 都有（伺服器 share_zip），張數和大小要算進去；修容版的大小用原圖估
-    const fixed = album.photos.filter(p => p.retouch);
+    const fixed = album.photos.filter(p => p.retouch || p.develop);
     const jpgBytes = [...album.photos, ...fixed].reduce((s, p) => s + (p.bytes || 0), 0), rawBytes = raws.reduce((s, p) => s + (p.raw_bytes || 0), 0);
     const item = (label, fmt, n, bytes) => {
       const a = document.createElement("a");
@@ -221,7 +304,10 @@
       b.onclick = () => { closeMenu(); startJob(); };
       dlMenu.append(b);
     }
-    dlMenu.append(item(t("全部 JPG"), "jpg", album.photos.length + fixed.length, jpgBytes));
+    // 全部 JPG 走 /export：伺服器先把調色版做好再打包（舊的 /zip 不會臨時算圖）
+    const jpgAll = item(t("全部 JPG"), "jpg", album.photos.length + fixed.length, jpgBytes);
+    jpgAll.onclick = (e) => { e.preventDefault(); closeMenu(); startExport(); };
+    dlMenu.append(jpgAll);
     if (raws.length) {
       dlMenu.append(item(t("全部 RAW"), "raw", raws.length, rawBytes));
       dlMenu.append(item(t("全部"), "all", album.photos.length + fixed.length + raws.length, jpgBytes + rawBytes));
@@ -232,9 +318,50 @@
 
   // 整本存到照片：下載好一批就等使用者按一次（分享面板一定要使用者自己按）
   const dlCancel = document.getElementById("dl-cancel");
-  let job = null;
+  let job = null, exp = null;
   const allLabel = () => t("下載 ▾");
-  function endJob(text) { job = null; dlCancel.hidden = true; dlAll.textContent = text || allLabel(); }
+  function endJob(text) { job = null; exp = null; dlCancel.hidden = true; dlAll.textContent = text || allLabel(); }
+
+  // 頁首下面的提示列（打包結果）
+  const notice = document.getElementById("notice");
+  function showNotice(nodes) {
+    notice.innerHTML = "";
+    const close = document.createElement("button"); close.className = "notice-close"; close.textContent = "×";
+    close.setAttribute("aria-label", t("關閉")); close.onclick = () => { notice.hidden = true; };
+    notice.append(...nodes, close); notice.hidden = false;
+  }
+  // 打包：POST /export 拿 job，輪詢到 done（伺服器同時只算一張調色版），再下載 zip
+  async function startExport() {
+    if (job || exp) return;
+    const mine = exp = {};
+    notice.hidden = true; dlCancel.hidden = false; dlAll.textContent = t("準備打包…");
+    try {
+      let r = await fetch(`${api}/export?min_stars=0`, { method: "POST" });
+      if (!r.ok) throw new Error(r.status);
+      let s = await r.json();
+      while (s.state !== "done") {
+        if (exp !== mine) return;
+        dlAll.textContent = t("打包中 {k}/{n}…", { k: s.done + s.failed.length, n: s.total });
+        await sleep(1500);
+        if (exp !== mine) return;
+        r = await fetch(`${api}/export/${s.job}`);
+        if (!r.ok) throw new Error(r.status);
+        s = await r.json();
+      }
+      if (exp !== mine) return;
+      endJob();
+      const link = document.createElement("a"); link.href = s.zip; link.setAttribute("download", "");
+      const nodes = [];
+      if (s.failed.length) {
+        const span = document.createElement("span");
+        span.textContent = t("{n} 張調色版做不出來，ZIP 裡只有原檔：{names}", { n: s.failed.length, names: s.failed.map(f => f.filename).join(t("、")) });
+        nodes.push(span);
+      }
+      const again = link.cloneNode(); again.textContent = t("沒有開始下載？點這裡"); nodes.push(again);
+      showNotice(nodes);
+      document.body.append(link); link.click(); link.remove();
+    } catch { if (exp === mine) endJob(t("打包失敗，再試一次")); }
+  }
   async function prepareBatch(j) {
     const list = j.list[j.i], mine = j;
     j.files = null;
@@ -254,6 +381,7 @@
     prepareBatch(job);
   }
   dlAll.addEventListener("click", async () => {
+    if (exp) return;            // 打包中
     if (!job) {
       dlMenu.hidden = !dlMenu.hidden;
       dlAll.setAttribute("aria-expanded", String(!dlMenu.hidden));
