@@ -5,3 +5,4 @@ deploy/data/
 __pycache__/
 *.pyc
 .env
+server/tests/real/

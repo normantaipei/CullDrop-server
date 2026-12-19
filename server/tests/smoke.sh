@@ -182,7 +182,7 @@ R=$(curl -s -X PUT -H "$T" -H 'Content-Type: application/json' -d '{"name":"W","
 WK=$(echo $R | j 'd["share_key"]')
 
 echo "— 版本：app 靠它知道伺服器要不要更新"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 6 "api level reported"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 7 "api level reported"
 
 echo "— 人物同步：名字 → 照片，帶版本寫入"
 FT=$B/api/manage/albums/cos_2026/face-tags; T2="Authorization: Bearer tok2"
@@ -219,7 +219,7 @@ F1=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA1; F2=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA2
 fpost() { curl -s -o $TMP/fs.json -w '%{http_code}' -X POST -H "$1" -H 'Content-Type: application/json' -d "$2" $FS; }
 chk "$(curl -s -o /dev/null -w '%{http_code}' $FS)" 401 "face sync needs token"
 chk "$(curl -s -H "$T" $FS | j '(d["epoch"], d["seq"], d["more"], d["records"])')" "('', 0, False, [])" "empty at first"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 6 "api level 6 (reported)"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 7 "api level 7 (reported)"
 NOPE=$(printf 'f%.0s' {1..64})
 chk "$(fpost "$T" "{\"source\":\"one\",\"epoch\":\"\",\"people\":[{\"id\":\"$P1\",\"name\":\" Saki \",\"created\":1},{\"id\":\"bad\"}],\"scans\":[{\"photo\":\"$J2\",\"faces\":[{\"id\":\"$F1\",\"person\":\"$P1\",\"vector\":\"AAEC\",\"box\":[0.1,0.2,0.3,0.4]},{\"id\":\"$F2\",\"person\":\"nope\"}]},{\"photo\":\"$NOPE\",\"faces\":[]}]}")" 200 "first scan accepted"
 EPF=$(j 'd["epoch"]' < $TMP/fs.json)
@@ -347,7 +347,7 @@ R=$(curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Conte
 chk "$(echo $R | j 'd["album"]')" "2026_11_15_殘星會" "chinese album name kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["tags"]')" "['人像', 'AI_VISION']" "chinese tags kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["creator"]')" "諾曼" "chinese creator kept"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 6 "api level 6"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 7 "api level 7"
 # 舊版 app 造成的分裂：同一場被拆成兩本，用工具併回來
 SZ=$(stat -f %z $TMP/zh8.jpg)
 curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Content-Range: bytes 0-$((SZ-1))/$SZ" \
@@ -679,6 +679,12 @@ chk "$(dv "{\"commit\":\"$D1\"}" $DU/restore | j '(len(d["commits"]), d["commits
 chk "$(dv '{"commit":null}' $DU/restore | j '(len(d["commits"]), d["commits"][0]["recipe"])')" "(4, {})" "restore to the original = an empty recipe"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"commit":"000000000000"}' $DU/restore)" 404 "unknown commit → 404"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":[1,2]}' $DU)" 400 "a recipe must be an object"
+for bc in '{"w":1.5,"h":1}' '{"x":0,"y":0,"w":0,"h":1}' '{"x":-0.2,"y":0,"w":0.5,"h":0.5}' '{"quarter":"a"}' '{"x":0.6,"y":0,"w":0.6,"h":1}' '[1]'; do
+  chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "{\"recipe\":{\"crop\":$bc}}" $DU)" 400 "bad crop $bc → 400"
+done
+chk "$(curl -s -H "$T" -H 'Accept-Language: ja' -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"w":2}}}' $DU | j 'd["detail"]')" "切り抜き範囲が正しくありません" "bad crop message is translated"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":1,"angle":2.5,"x":0.1,"y":0.1,"w":0.8,"h":0.8}}}' $DU)" 200 "a valid crop saves"
+dv '{"commit":null}' $DU/restore > /dev/null
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/share/nokey/develop/$RP)" 404 "unknown share key → 404"
 chk "$(curl -s -H "$T" $DU | j 'd["commits"][0]["device"] != ""')" True "the commit records which device saved it"
 chk "$(curl -s $B/api/share/$RK | j '[p.get("develop") for p in d["photos"] if p["id"] == "'$RP'"]')" "[None]" "restored to the original: not marked as colour-edited"
@@ -701,6 +707,43 @@ chk "$(curl -s $B/media/$RK/look/$LK/p/$RP | $PY -c "import sys,io; from PIL imp
 chk "$(curl -s -o /dev/null -w '%{http_code} %{content_type}' $B/media/$RK/look/$LK/s/$RP)" "200 image/webp" "…with a small thumbnail"
 dv '{"recipe":{"version":1,"basic":{"exposure":0.4}}}' >/dev/null
 chk "$(curl -s $B/api/share/$RK | j '[(p.get("look") != "'$LK'", p.get("look_ready")) for p in d["photos"] if p["id"] == "'$RP'"]')" "[(True, None)]" "a newer edit makes the old preview stale"
+
+echo "— 網頁調色（伺服器算圖）：ΔE 回歸、不用 token 查狀態、排隊、下載、打包"
+chk "$($PY server/tests/develop_deltae.py | j 'd["ok"]')" True "server render vs app reference: 1600px mean ΔE2000 ≤ 2, ¼ p99 ≤ 4"
+REALDE=$($PY server/tests/develop_deltae_real.py | j 'd["ok"]')
+if [ "$REALDE" = "None" ]; then echo "  (skip) real-photo ΔE: no fixtures in server/tests/real/"
+else chk "$REALDE" True "real photos vs app reference: mean ΔE2000 ≤ 2, ¼ p99 ≤ 4"; fi
+RR=$B/api/share/$RK/render/$RP
+waitdone() { for i in $(seq 1 60); do s=$(curl -s $1 | j "$2"); [ "$s" = "${3:-done}" ] && break; sleep 0.5; done; echo $s; }
+dv '{"commit":null}' $DU/restore >/dev/null
+chk "$(curl -s $RR | j '(d["develop"], d["state"])')" "(None, 'none')" "no colour edit → nothing to render (no token needed)"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -X POST $RR)" 404 "asking to render a photo with no colour edit → 404"
+chk "$(curl -s -X POST -H 'Accept-Language: en' $RR | j 'd["detail"]')" "This photo has no color edits" "…with a translated message"
+dv '{"recipe":{"version":1,"source":"raw","basic":{"exposure":0.3,"temperature":5000,"tint":8,"clarity":20,"sharpen":30}}}' >/dev/null
+chk "$(curl -s $RR | j '(d["source"], d["skipped"], d["state"])')" "('raw', ['clarity', 'sharpen', 'temperature', 'tint'], 'none')" "RAW recipe: white balance, clarity and sharpen are listed as skipped"
+dv '{"recipe":{"version":1,"source":"image","basic":{"exposure":0.4,"highlights":-30},"curve":{"rgb":[0,0,0.5,0.55,1,1]}}}' >/dev/null
+RL=$(curl -s $RR | j 'd["look"]')
+chk "$(curl -s $RR | j '(d["skipped"], d["state"])')" "([], 'none')" "JPG recipe the web can do fully: nothing skipped, not rendered yet"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("look") for p in d["photos"] if p["id"] == "'$RP'"][0]')" "$RL" "render look = the listing's look id"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/render/$RL/o/$RP)" 404 "edited version not ready → 404"
+chk "$(curl -s -X POST $RR | j 'd["state"] in ("queued", "rendering", "done")')" True "POST queues the render (no token)"
+chk "$(waitdone $RR 'd["state"]')" done "…and it finishes"
+chk "$(curl -s $RR | j 'sorted(d["urls"])')" "['o', 'p']" "done → full size and preview urls"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -X POST $RR)" 200 "asking again for a finished render is fine"
+chk "$(curl -s -D - -o $TMP/edit.jpg $B/media/$RK/render/$RL/o/$RP | grep -ci '_edit.jpg')" 1 "full size downloads as <name>_edit.jpg"
+chk "$($PY -c "from PIL import Image; a=Image.open('$TMP/edit.jpg'); b=Image.open('$TMP/RT01.JPG'); print(a.size == b.size and a.format)")" JPEG "…same size as the original, JPEG"
+chk "$(curl -s -o /dev/null -w '%{http_code} %{content_type}' $B/media/$RK/render/$RL/p/$RP)" "200 image/jpeg" "preview of the edited version"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("render_ready") for p in d["photos"] if p["id"] == "'$RP'"]')" "[True]" "the listing says the edited version is ready"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/render/$RL/x/$RP)" 404 "unknown kind → 404"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/nokey/render/$RP)" 404 "unknown share key → 404"
+EJ=$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')
+chk "${#EJ}" 16 "export makes a job"
+chk "$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')" "$EJ" "the same photos + edits = the same job"
+chk "$(waitdone $B/api/share/$RK/export/$EJ 'd["state"]')" done "export job finishes"
+chk "$(curl -s $B/api/share/$RK/export/$EJ | j '(d["total"], d["edited"], d["failed"], d["zip"].endswith("/zip"))')" "(1, 1, [], True)" "job counts and an empty failed list"
+curl -s -o $TMP/export.zip $B/api/share/$RK/export/$EJ/zip
+chk "$($PY -c "import zipfile; print(sorted(n.split('_')[-1] for n in zipfile.ZipFile('$TMP/export.zip').namelist()))")" "['RT01.JPG', 'edit.jpg']" "zip has the original and the edited version"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$RK/export/0000000000000000)" 404 "unknown export job → 404"
 # 刪照片：紀錄和輸出的檔一起清
 C5=$(rt "{\"parent\":null,\"author\":\"阿明\",\"faces\":{\"faceaaaa\":$FA}}" | j 'd["head"]')
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/retouch/$C5/s/$RP)" 200 "render again after restoring"
@@ -709,6 +752,7 @@ chk "$(ls $TMP/data/retouch/*/ | grep -c .)" 0 "deleting the photo removes its r
 chk "$(curl -s -o /dev/null -w '%{http_code}' $RU)" 404 "and its history"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $DU)" 404 "and its colour history"
 chk "$(ls $TMP/data/looks/*/ 2>/dev/null | grep -c .)" 0 "and its edited previews"
+chk "$(ls $TMP/data/render/[0-9a-f][0-9a-f]/ 2>/dev/null | grep -c .)" 0 "and the server-rendered edited versions"
 
 echo "— QA 補測：沒帶 / 帶錯 token（每個寫入端點都要 401，錯誤訊息三種語言）"
 # 每個請求換一個來源 IP，免得前面的錯誤次數觸發封鎖（429）
@@ -810,6 +854,10 @@ chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$QK/look/$LQ/p/$QP2)" 200
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$QPK/look/$LQ/p/$QP2)" 404 "look preview: person link can't see someone else's"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$QK2/look/$LQ/p/$QP2)" 404 "look preview: another album's key can't see it"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -X POST --data-binary @$TMP/look.jpg "$B/api/share/$QPK/look/$QP2?develop=$DQ&retouch=")" 404 "look upload via a person link for someone else's photo → 404"
+QEJ=$(curl -s -X POST $B/api/share/$QK/export | j 'd["job"]')
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QK/export/$QEJ)" 200 "whole-album export job via the album key"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QPK/export/$QEJ)" 404 "person link can't read a whole-album export job"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QPK/export/$QEJ/zip)" 404 "…nor download its zip"
 
 echo "— QA 補測：容量與狀態"
 chk "$(curl -s $B/healthz | j '(d["ok"], type(d["free_gb"]).__name__)')" "(True, 'float')" "healthz without token"

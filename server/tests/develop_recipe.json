@@ -1,0 +1,5 @@
+{"version": 1, "source": "image",
+ "basic": {"exposure": 0.25, "temperature": 5400, "tint": 6, "highlights": -35, "shadows": 30, "contrast": 12, "whites": 8, "blacks": -8, "vibrance": 15, "saturation": 5},
+ "curve": {"rgb": [0, 0, 0.25, 0.22, 0.75, 0.8, 1, 1]},
+ "mixer": {"orange.saturation": -15, "blue.luminance": -10},
+ "grade": {"shadows.hue": 220, "shadows.saturation": 15, "highlights.hue": 40, "highlights.saturation": 10}}
