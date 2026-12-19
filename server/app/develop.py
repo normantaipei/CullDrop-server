@@ -1,21 +1,23 @@
-"""網頁調色可行性原型（POC，不接 API）：用 PIL + numpy 照 app 的 DevelopPipeline 重做一份 JPG 調色。
+"""伺服器端調色渲染：用 PIL + numpy 照 app 的 DevelopPipeline 重做一份 JPG 調色（返圖頁的調色版下載用）。
 
-只做「逐像素」的項目：曝光、色溫/色調（近似）、亮部/陰影（模糊明暗遮罩）、對比/白色/黑色、點曲線、
-鮮豔度（近似）、飽和度、混色器、色輪、裁切。清晰度、去朦朧、光暈、暈影、降噪、銳利化、遮罩都還沒做。
+來源一律是 JPG（有修容就用修容後的）。做的項目：曝光、色溫/色調（近似，只有 source=image 的紀錄）、
+亮部/陰影（模糊明暗遮罩）、對比/白色/黑色、點曲線、鮮豔度（近似）、飽和度、混色器、色輪、裁切（含旋轉/拉直）。
+清晰度、去朦朧、光暈、暈影、降噪、銳利化、遮罩不做，analyze() 會列在 skipped 裡給前端提示。
 
-用法：python develop_poc.py <src.jpg> <out.jpg> --recipe r.json [--max 1600]
+手動測：python develop.py <src.jpg> <out.jpg> --recipe r.json [--max 1600]
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import resource
 import sys
 import time
 
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
-Image.MAX_IMAGE_PIXELS = 200_000_000
 
 BANDS = [("red", 0), ("orange", 30), ("yellow", 60), ("green", 120), ("aqua", 180), ("blue", 240), ("purple", 275), ("magenta", 315)]
 LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
@@ -181,6 +183,11 @@ SRGB_TO_XYZ = np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0
 BRADFORD = np.array([[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]])
 
 
+# 1 單位色調在 uv 法向量上的位移（×1e-4）。用 app 的 r3_wb（5000K / +10）在三張真實照片上掃出來：
+# 3.0 時相簿6第8張 mean ΔE 2.03，4.5 時 1.73（人像 1.04、夜景 0.76），取 4.5
+TINT_SCALE = 4.5
+
+
 def white_xyz(t, tint):
     x, y = cct_xy(t)
     # 色調：沿 uv 平面上和黑體軌跡垂直的方向偏（正的偏洋紅）；1 單位 ≈ 0.0001 Δv（Lightroom 的慣例），POC 先這樣估
@@ -193,7 +200,7 @@ def white_xyz(t, tint):
     if nv > 0:
         nu, nv = -nu, -nv
     # 方向用 app 的 neutral→wb 兩張圖反推矩陣校過（poc/fit_wb.py）：CoreImage 的 tint 正值在這個法向量的反方向
-    u, v = u - nu * tint * 1e-4 * 3, v - nv * tint * 1e-4 * 3
+    u, v = u - nu * tint * 1e-4 * TINT_SCALE, v - nv * tint * 1e-4 * TINT_SCALE
     x, y = 3 * u / (2 * u - 8 * v + 4), 2 * v / (2 * u - 8 * v + 4)
     return np.array([x / y, 1.0, (1 - x - y) / y])
 
@@ -211,29 +218,130 @@ def ramp(l, lo, hi):
     return t * t * (3 - 2 * t)
 
 
-def render(img: Image.Image, recipe: dict, timings: dict | None = None) -> Image.Image:
-    timings = {} if timings is None else timings
-    b = recipe.get("basic", {})
-    crop = recipe.get("crop")
-    if crop:  # {"x","y","w","h"} 0～1 的比例，POC 只做不旋轉的裁切
-        W, H = img.size
-        img = img.crop((round(crop["x"] * W), round(crop["y"] * H), round((crop["x"] + crop["w"]) * W), round((crop["y"] + crop["h"]) * H)))
-    t0 = time.perf_counter()
-    lin = srgb_to_linear(np.asarray(img.convert("RGB"), np.float32) / 255)
-    timings["decode_linear"] = time.perf_counter() - t0
+VERSION = 1  # 渲染演算法版本：改了會讓畫面不同的地方就加一，快取會跟著失效
+SKIPPABLE = ("clarity", "dehaze", "glow", "vignette", "sharpen", "luminanceNoise", "colorNoise")
+RAW_ONLY = ("temperature", "tint", "sharpen", "luminanceNoise", "colorNoise")
 
-    t0 = time.perf_counter()
+
+def is_raw(recipe: dict) -> bool:
+    """app 對著 RAW 調的紀錄（source 不是 image；沒寫＝舊版＝RAW）"""
+    return recipe.get("source") != "image"
+
+
+def analyze(recipe: dict) -> dict:
+    """伺服器只照 JPG 做：回傳這份紀錄裡哪些項目在網頁上不會套用，給返圖頁提示"""
+    b = recipe.get("basic", {}) or {}
+    raw = is_raw(recipe)
+    skipped = [k for k in SKIPPABLE if b.get(k)]
+    if raw:
+        skipped += [k for k in ("temperature", "tint") if b.get(k, 6500 if k == "temperature" else 0) not in (0, 6500)]
+    if recipe.get("masks"):
+        skipped.append("masks")
+    return {"source": "image" if not raw else "raw", "skipped": skipped}
+
+
+def effective(recipe: dict) -> dict:
+    """真正要套的參數：RAW 來的紀錄拿掉色溫/色調（JPG 已經是相機白平衡）"""
+    b = dict(recipe.get("basic", {}) or {})
+    if is_raw(recipe):
+        b.pop("temperature", None)
+        b.pop("tint", None)
+    return b
+
+
+def geometry(img: Image.Image, crop: dict | None) -> Image.Image:
+    """DevelopCrop：先順時針轉 quarter×90°，再拉直 angle 度（放大填滿畫框），最後裁 x/y/w/h（畫框比例、y 由上往下）"""
+    if not crop:
+        return img
+    for _ in range(int(crop.get("quarter", 0)) % 4):
+        img = img.transpose(Image.ROTATE_270)
+    angle = float(crop.get("angle", 0) or 0)
+    W, H = img.size
+    if angle:
+        r = math.radians(abs(angle))
+        c, s = math.cos(r), math.sin(r)
+        scale = max((W * c + H * s) / W, (W * s + H * c) / H)
+        # 正的 angle 是順時針；PIL rotate 正值是逆時針。以中心為準放大 scale 倍再轉
+        img = img.transform((W, H), Image.AFFINE, _affine(W, H, -angle, scale), Image.BICUBIC)
+    x, y, w, h = (float(crop.get(k, d)) for k, d in (("x", 0), ("y", 0), ("w", 1), ("h", 1)))
+    if (x, y, w, h) != (0, 0, 1, 1):
+        img = img.crop((round(x * W), round(y * H), round((x + w) * W), round((y + h) * H)))
+    return img
+
+
+def _affine(W, H, deg, scale):
+    # 輸出座標 → 來源座標：平移到中心、反向縮放、旋轉、平移回去
+    r = math.radians(deg)
+    c, s = math.cos(r) / scale, math.sin(r) / scale
+    cx, cy = W / 2, H / 2
+    return (c, s, cx - c * cx - s * cy, -s, c, cy + s * cx - c * cy)
+
+
+def zone_mask(img: Image.Image, b: dict, work_edge: int = 1024) -> Image.Image | None:
+    """亮部/陰影遮罩：模糊過的亮度（半徑短邊 2%）很平滑，所以在縮小圖上算完再放大回原尺寸，省記憶體也省時間"""
+    if not (b.get("highlights") or b.get("shadows")):
+        return None
+    small = img.copy()
+    small.thumbnail((work_edge, work_edge), Image.BILINEAR)
+    lin = _exposure_wb(srgb_to_linear(np.asarray(small, np.float32) / 255), b)
+    l8 = Image.fromarray((np.clip(linear_to_srgb(lin @ LUMA), 0, 1) * 255 + 0.5).astype(np.uint8))
+    l8 = l8.filter(ImageFilter.GaussianBlur(min(small.size) * 0.02))
+    return l8.resize(img.size, Image.BILINEAR) if l8.size != img.size else l8
+
+
+def _exposure_wb(lin, b):
     ev = b.get("exposure", 0)
     if ev:
         lin *= np.float32(2 ** ev)
     temp, tint = b.get("temperature", 6500), b.get("tint", 0)
     if temp != 6500 or tint:
         lin = lin @ wb_matrix(temp, tint).T
+    return lin
+
+
+def render_file(src: str, recipe: dict, outputs: list, strip: int = 128) -> dict:
+    """正式用：讀 JPG（照 EXIF 轉正）→ 裁切 → 分條調色 → 存檔。outputs = [(路徑, 長邊或 0, quality)]。
+    分條處理讓 60MP 也只要幾百 MB；回傳耗時。"""
+    t0 = time.perf_counter()
+    img = Image.open(src)
+    img.draft("RGB", img.size)
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    img = geometry(img, recipe.get("crop"))
+    b = effective(recipe)
+    mask = zone_mask(img, b)
+    W, H = img.size
+    out = Image.new("RGB", (W, H))
+    for y in range(0, H, strip):
+        box = (0, y, W, min(H, y + strip))
+        lb = np.asarray(mask.crop(box), np.float32) / 255 if mask is not None else None
+        out.paste(render(img.crop(box), recipe, lb=lb, basic=b, geometry_done=True), (0, y))
+    del img, mask
+    for path, edge, q in outputs:
+        o = out
+        if edge and max(out.size) > edge:
+            o = out.copy()
+            o.thumbnail((edge, edge), Image.LANCZOS)
+        o.save(path, "JPEG", quality=q)
+    return {"size": [W, H], "seconds": round(time.perf_counter() - t0, 2)}
+
+
+def render(img: Image.Image, recipe: dict, timings: dict | None = None, lb=None, basic=None, geometry_done=False) -> Image.Image:
+    timings = {} if timings is None else timings
+    b = effective(recipe) if basic is None else basic
+    if not geometry_done:
+        img = geometry(img, recipe.get("crop"))
+    t0 = time.perf_counter()
+    lin = srgb_to_linear(np.asarray(img.convert("RGB"), np.float32) / 255)
+    timings["decode_linear"] = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    lin = _exposure_wb(lin, b)
     hi, sh = b.get("highlights", 0) / 100, b.get("shadows", 0) / 100
     if hi or sh:
         # app：明暗遮罩先模糊（半徑約短邊 2%），亮部 ±1.2EV、陰影 ±1.5EV 用遮罩混回去
-        l8 = Image.fromarray((np.clip(linear_to_srgb(lin @ LUMA), 0, 1) * 255).astype(np.uint8))
-        lb = np.asarray(l8.filter(ImageFilter.GaussianBlur(min(img.size) * 0.02)), np.float32) / 255
+        if lb is None:
+            l8 = Image.fromarray((np.clip(linear_to_srgb(lin @ LUMA), 0, 1) * 255).astype(np.uint8))
+            lb = np.asarray(l8.filter(ImageFilter.GaussianBlur(min(img.size) * 0.02)), np.float32) / 255
         if hi:
             m = ramp(lb, 0.4, 0.95)[..., None]
             lin = lin * (1 - m) + lin * np.float32(2 ** (hi * 1.2)) * m
@@ -294,12 +402,12 @@ def main(argv=None):
     t_load = time.perf_counter() - t0
     timings: dict = {}
     t1 = time.perf_counter()
-    if a.strip:
-        W, H = img.size
-        parts = [render(img.crop((0, y, W, min(H, y + a.strip))), recipe, timings) for y in range(0, H, a.strip)]
-        out = Image.new("RGB", img.size)
-        for n, p in enumerate(parts):
-            out.paste(p, (0, n * a.strip))
+    if a.strip:  # 走正式的 render_file（分條＋縮小遮罩），量全尺寸時間與記憶體
+        del img
+        info = render_file(a.src, recipe, [(a.out, a.max, 95)], a.strip)
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+        print(json.dumps({**info, "load_s": round(t_load, 2), "total_s": round(time.perf_counter() - t0, 2), "peak_rss_mb": round(rss)}))
+        return
     else:
         out = render(img, recipe, timings)
     t_render = time.perf_counter() - t1
@@ -307,7 +415,6 @@ def main(argv=None):
     out.save(a.out, quality=95)
     t_save = time.perf_counter() - t2
     try:
-        import resource
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
     except Exception:
         rss = -1

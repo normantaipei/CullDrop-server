@@ -1,0 +1,52 @@
+# 網頁調色（伺服器算圖）API — SERVER_API 7
+
+app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照同一套公式算出調色版，返圖頁不用 token 就能查狀態、看預覽、下載單張和打包。
+這一期只讀不寫：網頁不能改配方。
+
+## 一張照片
+
+`GET /api/share/{key}/render/{photo_id}` 只查，不排隊。`POST` 同一路徑 = 排隊做（做好了、在做的不會重做；失敗過的會重試），回傳一樣。
+
+```json
+{"photo_id": "…", "develop": "a1b2c3d4e5f6", "retouch": "…或 null", "look": "0123456789ab", "version": 1,
+ "recipe": {…}, "source": "image" | "raw", "skipped": ["clarity", …],
+ "state": "none" | "queued" | "rendering" | "done" | "failed", "reason": "…（只有 failed 有）",
+ "urls": {"o": "/media/{key}/render/{look}/o/{photo_id}", "p": "/media/{key}/render/{look}/p/{photo_id}"}}
+```
+
+- 沒調色的照片：`{"photo_id", "develop": null, "state": "none"}`；對它 POST → 404「這張照片沒有調色」。
+- 有修容的照片，調色版是做在修容後的圖上（和 app 一樣）；`look` 和相簿 JSON 裡的 `look` 是同一個值，配方或修容改了就換。
+- 相簿 JSON（`GET /api/share/{key}`）裡調色版做好的照片多 `"render_ready": true`。
+- `skipped`：網頁版做不到、這張照片又有用到的項目，前端拿來提示「這些效果要在 app 看」。可能的值：
+  `clarity` `dehaze` `glow` `vignette` `sharpen` `luminanceNoise` `colorNoise` `masks`；配方來源是 RAW（`source: "raw"`）時還有 `temperature` `tint`（RAW 的白平衡伺服器做不到，用原本的 JPG 當底）。
+- `reason`（failed 時）：`source_missing`（原圖不見了）`too_large` `out_of_memory` `decode_failed` `render_failed`。失敗記錄留 1 小時，之後 GET 會回 `none`，可以再 POST。
+
+## 圖檔
+
+`GET|HEAD /media/{key}/render/{look}/{o|p}/{photo_id}`
+- `o`：裁切後的原尺寸 JPG（q92，已照 EXIF 轉正），下載檔名 `<原檔名>_edit.jpg`；`p`：長邊 2048（q88）。
+- 網址帶 `look`，內容不會變（`Cache-Control: immutable`）。還沒做好 → 404「調色版還沒做好」。
+
+## 打包
+
+1. `POST /api/share/{key}/export?min_stars=0` → `{"job", "state", "total", "done", "pending", "edited", "failed", "zip"}`，同時把需要的調色版排隊。照片和編輯一樣 = 同一個 `job`（可以重複 POST）。
+2. `GET /api/share/{key}/export/{job}` 輪詢，`state` 從 `rendering` 到 `done`。`failed: [{"id","filename","reason"}]` 列出做不出來的，不會擋住打包。
+3. `done` 後 `GET /api/share/{key}/export/{job}/zip`（還沒好回 409「打包還沒準備好」；不認得的 job 404「沒有這個打包工作」）。
+   zip 內：每張原檔 + 有調色的 `<原檔名>_edit.jpg`（失敗的只有原檔）+ 只有修容沒調色的 `<原檔名>_retouch.jpg`。
+
+舊的 `GET /api/share/{key}/zip` 不變；有已做好的調色版會一起放 `_edit.jpg`，但不會臨時算圖。
+
+## 伺服器端的設定（環境變數）
+
+| 變數 | 預設 | 說明 |
+|---|---|---|
+| `CULLDROP_RENDER_WORKERS` | 1 | 同時算幾張（跨 uvicorn worker 共用）。60MP 一張約 11 秒、峰值約 1 GB |
+| `CULLDROP_RENDER_CACHE_GB` | 20 | 調色版快取上限，超過從最久沒用的刪到 90% |
+| `CULLDROP_RENDER_CACHE_DAYS` | 30 | 超過這麼久沒人看的刪掉 |
+
+打包工作記錄留 24 小時。快取的 key 是 `photo + album + look + 管線版本`，管線（`server/app/develop.py` 的 `VERSION`）改了就整批重算。
+
+## 和 app 的差距（回歸測試）
+
+`server/tests/develop_deltae.py`：合成測試圖 + `develop_recipe.json`，伺服器的結果和 app（`CulldropCoreChecks --develop`）做的 `develop_ref.jpg` 比 ΔE2000。
+標準：1600px 平均 ≤ 2.0、縮 ¼ 後 p99 ≤ 4。smoke 會跑。app 的管線改了要重做參考圖（做法寫在腳本開頭）。

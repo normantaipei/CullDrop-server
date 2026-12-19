@@ -32,6 +32,7 @@ import ipaddress
 import json
 import math
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -54,6 +55,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import develop as dev_render
 from . import i18n, retouch
 
 # ---------- 設定 ----------
@@ -90,7 +92,10 @@ UPLOAD_STALE_SEC = 6 * 3600   # 沒動靜的半成品上傳多久後清掉
 #       伺服器只保管配方，不照著算圖（調色只在手機上做）。
 #       修容多存每張臉的特徵點（存檔時帶 "landmarks"，讀紀錄時回 "landmarks"）：手動加的臉換一台裝置也能接著調，不用重找。
 #       編輯後的預覽（/api/share/{key}/look/{photo_id}）：app 算好調色＋修容＋裁切的樣子傳上來，相簿清單用 "look" 告訴其他裝置
-SERVER_API = 6
+#   7 = 伺服器照調色紀錄算圖（develop.py，只照 JPG、只做逐像素的項目）：/api/share/{key}/render/{photo_id}（不用 token，
+#       回配方、skipped、狀態 queued/rendering/done/failed）、/media/{key}/render/{look}/{o|p}/{photo_id}、
+#       打包下載 /api/share/{key}/export（先排隊做好再打包）。相簿清單多 "render_ready"。app 不用改，舊版照舊能用
+SERVER_API = 7
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 SLUG_RE = re.compile(r"^[\w.\-]{1,100}$")
@@ -1667,6 +1672,8 @@ def share_album(key: str):
         if p["id"] in looks:
             p["develop"] = True                # 在 app 調過色（app 的相簿上標示用）
             p["look"] = looks[p["id"]][0]      # 編輯後的預覽（app 用）：該用哪一份、傳上來了沒
+            if render_path(a["id"], p["id"], p["look"], "o").exists():
+                p["render_ready"] = True       # 伺服器的調色版做好了（返圖頁用 /media/<key>/render/<look>/…）
             if looks[p["id"]][1]:
                 p["look_ready"] = True
                 p["look_w"], p["look_h"] = looks[p["id"]][2], looks[p["id"]][3]
@@ -1747,6 +1754,7 @@ def share_zip(key: str, min_stars: int = 0, fmt: str = "jpg"):
         a, visible, title = share_view(con, key)
         rows = con.execute(f"SELECT * FROM photos WHERE album_id=? {ORDER}", (a["id"],)).fetchall()
         heads = retouch_active(con, a["id"], with_state=True)
+        looks = looks_current(con, a["id"])
     rows = [r for r in rows if (r["stars"] or 0) >= min_stars and (visible is None or r["photo_id"] in visible)]
     if fmt not in ("jpg", "raw", "all"):
         raise HTTPException(400, "fmt 要是 jpg、raw 或 all")
@@ -1756,7 +1764,12 @@ def share_zip(key: str, min_stars: int = 0, fmt: str = "jpg"):
             name = r["filename"]
             items.append((name if name not in seen else f"{r['photo_id'][:8]}_{name}", original_path(r["photo_id"])))
             seen.add(name)
-            if r["photo_id"] in heads:      # 修過的：原圖之外多一張 _retouch
+            done = render_path(a["id"], r["photo_id"], looks[r["photo_id"]][0], "o") if r["photo_id"] in looks else None
+            if done and done.exists():      # 伺服器已經做好的調色版（含修容）：多一張 _edit。這裡不現做，要等做好用 /export
+                name = edit_name(r["filename"])
+                items.append((name if name not in seen else f"{r['photo_id'][:8]}_{name}", done))
+                seen.add(name)
+            elif r["photo_id"] in heads:      # 修過的：原圖之外多一張 _retouch
                 commit, state = heads[r["photo_id"]]
                 name = retouch_name(r["filename"])
                 items.append((name if name not in seen else f"{r['photo_id'][:8]}_{name}",
@@ -1776,6 +1789,407 @@ def share_zip(key: str, min_stars: int = 0, fmt: str = "jpg"):
 def _quote(s: str) -> str:
     from urllib.parse import quote
     return quote(s, safe="")
+
+
+# ---------------------------------------------------------------- 伺服器端調色（返圖頁的調色版）
+# app 存的調色紀錄在伺服器上照 JPG 重做一份（develop.py；有修容就用修容後的圖），給返圖頁顯示和下載。
+# 一份成品對應 look_id(調色最新那一筆, 修容最新那一筆) + 演算法版本：任何一邊有新的就是新的一份，舊的等清理。
+# 狀態都放在檔案上（多個 uvicorn worker 看到的一樣）：<base>.queued 排隊中、<base>.lock 做到一半、
+# <base>_o.jpg 做好了、<base>.err 失敗（內容是原因代碼）。同時渲染的張數用 slot 檔鎖限制，跨 worker 算。
+
+RENDER_WORKERS = max(1, int(os.environ.get("CULLDROP_RENDER_WORKERS", "1")))                # 整台同時渲染幾張（一張 60MP 約 1 GB）
+RENDER_CACHE_BYTES = int(float(os.environ.get("CULLDROP_RENDER_CACHE_GB", "20")) * 1024**3)  # 成品總量上限，超過從最久沒用的刪
+RENDER_CACHE_DAYS = float(os.environ.get("CULLDROP_RENDER_CACHE_DAYS", "30"))              # 多久沒人看就刪
+RENDER_ERR_HOURS = 1                # 失敗紀錄留多久（過了再要就重做）
+EXPORT_KEEP_HOURS = 24              # 打包工作留多久
+RENDER_KINDS = {"o": 0, "p": PREVIEW_EDGE}
+_render_q: "queue.Queue" = queue.Queue()
+_render_threads: list = []
+_render_guard = threading.Lock()
+_render_swept = [0.0]
+
+
+def render_dir() -> Path:
+    return DATA_DIR / "render"
+
+
+def render_base(album_id: int, photo_id: str, look: str) -> Path:
+    return render_dir() / photo_id[:2] / f"{photo_id}_{album_id}_{look}_v{dev_render.VERSION}"
+
+
+def _sib(base: Path, suffix: str) -> Path:
+    return base.with_name(base.name + suffix)
+
+
+def render_path(album_id: int, photo_id: str, look: str, kind: str) -> Path:
+    return _sib(render_base(album_id, photo_id, look), f"_{kind}.jpg")
+
+
+def edit_name(filename: str) -> str:
+    return f"{Path(filename).stem}_edit.jpg"
+
+
+def _pid_alive(path: Path) -> bool:
+    try:
+        os.kill(int(path.read_text().strip() or 0), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _file_state(done: Path, base: Path):
+    """(none|queued|rendering|done|failed, 原因)。程序當掉留下的 .lock / .queued 會認出來當作沒做。"""
+    if done.exists():
+        return "done", None
+    err = _sib(base, ".err")
+    if err.exists():
+        if time.time() - err.stat().st_mtime < RENDER_ERR_HOURS * 3600:
+            return "failed", err.read_text().strip() or "render_failed"
+        _unlink(err)
+    lock = _sib(base, ".lock")
+    if lock.exists():
+        try:
+            with open(lock, "a") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f, fcntl.LOCK_UN)
+            _unlink(lock)
+        except OSError:
+            return "rendering", None
+    q = _sib(base, ".queued")
+    if q.exists():
+        if _pid_alive(q):
+            return "queued", None
+        _unlink(q)
+    return "none", None
+
+
+def render_state(album_id: int, photo_id: str, look: str):
+    return _file_state(render_path(album_id, photo_id, look, "o"), render_base(album_id, photo_id, look))
+
+
+def retouch_state_file(album_id: int, photo_id: str, commit: str):
+    o = retouch_path(album_id, photo_id, commit, "o")
+    return _file_state(o, o.with_suffix(""))
+
+
+@contextmanager
+def _render_slot():
+    """跨 worker 的同時渲染上限：搶得到 slot 檔鎖才做"""
+    render_dir().mkdir(parents=True, exist_ok=True)
+    while True:
+        for i in range(RENDER_WORKERS):
+            f = open(render_dir() / f"slot{i}.lock", "w")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                f.close()
+                continue
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+                f.close()
+            return
+        time.sleep(0.2)
+
+
+def _run_job(base: Path, done: Path, work):
+    lock_path = _sib(base, ".lock")
+    reason = None
+    try:
+        with _render_slot(), open(lock_path, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                if not done.exists():
+                    _unlink(_sib(base, ".err"))
+                    work()
+            finally:
+                _unlink(lock_path)
+    except FileNotFoundError:
+        reason = "source_missing"
+    except MemoryError:
+        reason = "out_of_memory"
+    except Image.DecompressionBombError:
+        reason = "too_large"
+    except (OSError, SyntaxError) as e:      # PIL 讀不出來
+        reason = "decode_failed"
+        print(f"render: {base.name} 讀檔失敗：{e}", flush=True)
+    except Exception as e:
+        reason = "render_failed"
+        print(f"render: {base.name} 失敗：{e!r}", flush=True)
+    if reason:
+        try:
+            _sib(base, ".err").write_text(reason)
+        except OSError:
+            pass
+    _unlink(_sib(base, ".queued"))
+    render_sweep()
+
+
+def _render_work(album_id, photo_id, look, recipe, rtouch):
+    def work():
+        src = retouch_files(album_id, photo_id, rtouch[0], rtouch[1])["o"] if rtouch else original_path(photo_id)
+        if not src.exists():
+            raise FileNotFoundError(src)
+        tmps = {k: _sib(render_path(album_id, photo_id, look, k), ".tmp") for k in RENDER_KINDS}
+        dev_render.render_file(str(src), recipe, [(tmps[k], RENDER_KINDS[k], 92 if k == "o" else 88) for k in RENDER_KINDS])
+        for k in ("p", "o"):                 # o 最後換上：o 在就代表整份做好了
+            os.replace(tmps[k], render_path(album_id, photo_id, look, k))
+    return work
+
+
+def _render_loop():
+    while True:
+        job = _render_q.get()
+        try:
+            job()
+        except Exception as e:
+            print(f"render: {e!r}", flush=True)
+
+
+def _enqueue(base: Path, job):
+    base.parent.mkdir(parents=True, exist_ok=True)
+    _sib(base, ".queued").write_text(str(os.getpid()))
+    _render_q.put(job)
+    with _render_guard:
+        while len(_render_threads) < RENDER_WORKERS:
+            t = threading.Thread(target=_render_loop, daemon=True, name="render")
+            t.start()
+            _render_threads.append(t)
+
+
+def render_enqueue(album_id: int, photo_id: str, info: dict, retry: bool = False):
+    look, base = info["look"], render_base(album_id, photo_id, info["look"])
+    st, _ = render_state(album_id, photo_id, look)
+    if st == "failed" and retry:
+        _unlink(_sib(base, ".err"))
+        st = "none"
+    if st != "none":
+        return
+    rtouch = (info["retouch"], info["retouch_state"]) if info.get("retouch") else None
+    done = render_path(album_id, photo_id, look, "o")
+    _enqueue(base, lambda: _run_job(base, done, _render_work(album_id, photo_id, look, info["recipe"], rtouch)))
+
+
+def retouch_enqueue(album_id: int, photo_id: str, commit: str, state: dict):
+    o = retouch_path(album_id, photo_id, commit, "o")
+    if retouch_state_file(album_id, photo_id, commit)[0] != "none":
+        return
+    _enqueue(o.with_suffix(""), lambda: _run_job(o.with_suffix(""), o, lambda: retouch_files(album_id, photo_id, commit, state)))
+
+
+def render_infos(con, album_id: int) -> dict:
+    """有調色的照片 → 這一份要做的東西（調色最新那一筆、配方、修容最新那一筆和它的狀態、look）"""
+    heads = develop_heads(con, album_id)
+    rheads = retouch_active(con, album_id, with_state=True)
+    out = {}
+    for photo_id, dev in heads.items():
+        row = con.execute("SELECT recipe FROM develop_commits WHERE album_id=? AND id=?", (album_id, dev)).fetchone()
+        rt = rheads.get(photo_id)
+        out[photo_id] = {"develop": dev, "recipe": json.loads(row["recipe"]), "retouch": rt[0] if rt else None,
+                         "retouch_state": rt[1] if rt else None, "look": look_id(dev, rt[0] if rt else "")}
+    return out
+
+
+def render_json(key: str, album_id: int, photo_id: str, info: Optional[dict]) -> dict:
+    if not info:
+        return {"photo_id": photo_id, "develop": None, "state": "none"}
+    st, reason = render_state(album_id, photo_id, info["look"])
+    out = {"photo_id": photo_id, "develop": info["develop"], "retouch": info["retouch"], "look": info["look"],
+           "version": dev_render.VERSION, "recipe": info["recipe"], **dev_render.analyze(info["recipe"]), "state": st}
+    if reason:
+        out["reason"] = reason
+    if st == "done":
+        out["urls"] = {k: f"/media/{key}/render/{info['look']}/{k}/{photo_id}" for k in RENDER_KINDS}
+    return out
+
+
+def _render_info_one(key: str, photo_id: str):
+    with db() as con:
+        a = develop_photo(con, key, photo_id)
+        if photo_id not in develop_heads(con, a["id"]):
+            return a, None
+        return a, render_infos(con, a["id"]).get(photo_id)
+
+
+@app.get("/api/share/{key}/render/{photo_id}")
+def render_get(key: str, photo_id: str):
+    """不用 token：這張照片現在的調色配方、網頁上做不到的項目（skipped）、調色版的狀態。只看不排隊。"""
+    a, info = _render_info_one(key, photo_id)
+    return render_json(key, a["id"], photo_id, info)
+
+
+@app.post("/api/share/{key}/render/{photo_id}")
+def render_post(key: str, photo_id: str):
+    """排隊做這張的調色版（已經在做、做好了就不會重做；失敗過的會重試）。回傳和 GET 一樣。"""
+    a, info = _render_info_one(key, photo_id)
+    if not info:
+        raise HTTPException(404, "這張照片沒有調色")
+    render_enqueue(a["id"], photo_id, info, retry=True)
+    return render_json(key, a["id"], photo_id, info)
+
+
+@app.api_route("/media/{key}/render/{look}/{kind}/{photo_id}", methods=["GET", "HEAD"])
+def render_media(key: str, look: str, kind: str, photo_id: str):
+    """調色版（o 原尺寸 JPG，下載檔名 <原檔名>_edit.jpg；p 長邊 2048）。網址帶 look，內容不變。"""
+    if kind not in RENDER_KINDS or not COMMIT_RE.match(look) or not SHA_RE.match(photo_id):
+        raise HTTPException(404)
+    with db() as con:
+        a = develop_photo(con, key, photo_id)
+        r = con.execute("SELECT filename FROM photos WHERE album_id=? AND photo_id=?", (a["id"], photo_id)).fetchone()
+    path = render_path(a["id"], photo_id, look, kind)
+    if not path.exists():
+        raise HTTPException(404, "調色版還沒做好")
+    try:
+        os.utime(path)          # 清理照最後使用時間
+    except OSError:
+        pass
+    return FileResponse(path, media_type="image/jpeg", headers=IMMUTABLE, filename=edit_name(r["filename"]) if kind == "o" else None)
+
+
+def render_sweep(force: bool = False):
+    """清快取：超過 RENDER_CACHE_DAYS 沒用的刪掉；總量超過 RENDER_CACHE_BYTES 就從最久沒用的刪到 90%。打包工作留 EXPORT_KEEP_HOURS。"""
+    now = time.time()
+    if not force and now - _render_swept[0] < 600:
+        return
+    _render_swept[0] = now
+    root = render_dir()
+    if not root.is_dir():
+        return
+    items = []
+    for o in root.glob("*/*_o.jpg"):
+        base = o.with_name(o.name[:-6])
+        try:
+            st = o.stat()
+            size = st.st_size + sum(p.stat().st_size for p in (_sib(base, "_p.jpg"),) if p.exists())
+        except OSError:
+            continue
+        items.append((st.st_mtime, size, base))
+    total = sum(i[1] for i in items)
+    trimming = total > RENDER_CACHE_BYTES
+    for mtime, size, base in sorted(items, key=lambda i: i[0]):
+        if trimming and total <= RENDER_CACHE_BYTES * 0.9:
+            trimming = False
+        if trimming or now - mtime > RENDER_CACHE_DAYS * 86400:
+            for k in RENDER_KINDS:
+                _unlink(_sib(base, f"_{k}.jpg"))
+            total -= size
+    for j in (root / "jobs").glob("*.json") if (root / "jobs").is_dir() else ():
+        try:
+            if now - j.stat().st_mtime > EXPORT_KEEP_HOURS * 3600:
+                _unlink(j)
+        except OSError:
+            pass
+
+
+# 打包下載（調色版）：先 POST 開一個打包工作，伺服器把要調色/修容的照片全部排隊做好，
+# 頁面輪詢 GET 看進度，全部做完（成功或失敗）才下載 zip。失敗的照片只放原圖，清單在 failed 裡。
+
+def export_path(job: str) -> Path:
+    return render_dir() / "jobs" / f"{job}.json"
+
+
+def export_ensure(album_id: int, data: dict):
+    """還沒做也沒在排隊的（重開機、快取被清掉）補排"""
+    for e in data["entries"]:
+        if e.get("look"):
+            render_enqueue(album_id, e["id"], e)
+        elif e.get("retouch"):
+            retouch_enqueue(album_id, e["id"], e["retouch"], e["retouch_state"])
+
+
+def export_json(key: str, job: str, album_id: int, data: dict) -> dict:
+    done, pending, failed, edited = 0, 0, [], 0
+    for e in data["entries"]:
+        if e.get("look"):
+            st, reason = render_state(album_id, e["id"], e["look"])
+        elif e.get("retouch"):
+            st, reason = retouch_state_file(album_id, e["id"], e["retouch"])
+        else:
+            st, reason = "done", None
+        if st == "done":
+            done += 1
+            edited += bool(e.get("look") or e.get("retouch"))
+        elif st == "failed":
+            failed.append({"id": e["id"], "filename": e["filename"], "reason": reason})
+        else:
+            pending += 1
+    out = {"job": job, "state": "rendering" if pending else "done", "total": len(data["entries"]), "done": done,
+           "pending": pending, "edited": edited, "failed": failed}
+    if not pending:
+        out["zip"] = f"/api/share/{key}/export/{job}/zip"
+    return out
+
+
+def _export_load(con, key: str, job: str):
+    a, _, title = share_view(con, key)
+    if not re.fullmatch(r"[0-9a-f]{16}", job) or not export_path(job).exists():
+        raise HTTPException(404, "沒有這個打包工作")
+    data = json.loads(export_path(job).read_text())
+    if data["album"] != a["id"]:
+        raise HTTPException(404, "沒有這個打包工作")
+    return a, title, data
+
+
+@app.post("/api/share/{key}/export")
+def export_start(key: str, min_stars: int = 0):
+    """開打包工作（JPG：原圖＋調色版 _edit.jpg／只有修容的 _retouch.jpg）。同樣的照片和版本拿到同一個 job。"""
+    with db() as con:
+        a, visible, _ = share_view(con, key)
+        rows = con.execute(f"SELECT * FROM photos WHERE album_id=? {ORDER}", (a["id"],)).fetchall()
+        infos = render_infos(con, a["id"])
+        rheads = retouch_active(con, a["id"], with_state=True)
+    rows = [r for r in rows if (r["stars"] or 0) >= min_stars and (visible is None or r["photo_id"] in visible)]
+    if not rows:
+        raise HTTPException(404, "沒有可下載的檔案")
+    entries = []
+    for r in rows:
+        e = {"id": r["photo_id"], "filename": r["filename"]}
+        if r["photo_id"] in infos:
+            e.update(infos[r["photo_id"]])
+        elif r["photo_id"] in rheads:
+            e["retouch"], e["retouch_state"] = rheads[r["photo_id"]]
+        entries.append(e)
+    sig = json.dumps([a["id"], min_stars, [(e["id"], e.get("look"), e.get("retouch")) for e in entries]])
+    job = hashlib.sha256(sig.encode()).hexdigest()[:16]
+    data = {"album": a["id"], "min_stars": min_stars, "entries": entries, "created": time.time()}
+    p = export_path(job)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _sib(p, ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    os.replace(tmp, p)
+    export_ensure(a["id"], data)
+    return export_json(key, job, a["id"], data)
+
+
+@app.get("/api/share/{key}/export/{job}")
+def export_status(key: str, job: str):
+    with db() as con:
+        a, _, data = _export_load(con, key, job)
+    export_ensure(a["id"], data)
+    return export_json(key, job, a["id"], data)
+
+
+@app.get("/api/share/{key}/export/{job}/zip")
+def export_zip(key: str, job: str):
+    with db() as con:
+        a, title, data = _export_load(con, key, job)
+    if export_json(key, job, a["id"], data)["pending"]:
+        raise HTTPException(409, "打包還沒準備好")
+    items, seen = [], set()
+
+    def add(name, path):
+        items.append((name if name not in seen else f"{e['id'][:8]}_{name}", path))
+        seen.add(name)
+    for e in data["entries"]:
+        add(e["filename"], original_path(e["id"]))
+        if e.get("look"):
+            add(edit_name(e["filename"]), render_path(a["id"], e["id"], e["look"], "o"))       # 失敗的不存在，_zip_stream 會略過
+        elif e.get("retouch"):
+            add(retouch_name(e["filename"]), retouch_path(a["id"], e["id"], e["retouch"], "o"))
+    zipname = title + (f"_{data['min_stars']}star" if data["min_stars"] else "") + ".zip"
+    return StreamingResponse(_zip_stream(items), media_type="application/zip",
+                             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{_quote(zipname)}"})
 
 
 # ---------- 修容（捏臉）----------
@@ -2284,10 +2698,11 @@ def look_path(album_id: int, photo_id: str, look: str, kind: str) -> Path:
 
 def look_forget(album_id: int, photo_id: str, keep: str = ""):
     folder = DATA_DIR / "looks" / photo_id[:2]
-    if not folder.is_dir():
-        return
-    for p in folder.glob(f"{photo_id}_{album_id}_*"):
+    for p in folder.glob(f"{photo_id}_{album_id}_*") if folder.is_dir() else ():
         if not keep or not p.name.startswith(f"{photo_id}_{album_id}_{keep}_"):
+            _unlink(p)
+    if not keep:   # 刪照片：伺服器算的調色版也一起清
+        for p in (render_dir() / photo_id[:2]).glob(f"{photo_id}_{album_id}_*"):
             _unlink(p)
 
 
