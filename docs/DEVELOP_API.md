@@ -44,11 +44,23 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 舊的 `GET /api/share/{key}/zip` 不變；有已做好的調色版會一起放 `_edit.jpg`，但不會臨時算圖。
 
+## 背景補算
+
+調色版原本是有人點開照片（或按打包）才算。現在伺服器閒著的時候會自己把「現在這份編輯還沒有調色版」的照片補上，
+舊相簿裡調過色的照片不用一張一張點開就能下載（相簿 JSON 的 `render_ready` 會自己變成 true）。
+
+- 整台只有一個行程在補，一次一張；有人在等（點開照片、打包、修容輸出）就先讓，補算只在沒人排隊時拿下一張。
+- 剛存的調色先等 app 的預覽傳上來（最多 2 分鐘），照它校正再算，免得算兩次。
+- 調色版快取超過上限的 85%、或磁碟快滿就停（紀錄裡會說原因）；照片多的話把 `CULLDROP_RENDER_CACHE_GB` 調大。
+- 現在用得到的調色版不會因為「太久沒人看」被清掉（補算每天更新它的時間）；編輯改掉之後舊的那一份才會照 `CULLDROP_RENDER_CACHE_DAYS` 清。
+- 進度看紀錄：`journalctl -u culldrop | grep backfill`（`有 N 張調色版要補算`、`補算了 N 張調色版`）。
+
 ## 伺服器端的設定（環境變數）
 
 | 變數 | 預設 | 說明 |
 |---|---|---|
 | `CULLDROP_RENDER_WORKERS` | 1 | 同時算幾張（跨 uvicorn worker 共用）。60MP 一張約 11 秒、峰值約 1 GB |
+| `CULLDROP_RENDER_BACKFILL` | 60 | 背景補算多久巡一次（秒）；0 = 關掉，有人要才算 |
 | `CULLDROP_RENDER_CACHE_GB` | 20 | 調色版快取上限，超過從最久沒用的刪到 90% |
 | `CULLDROP_RENDER_CACHE_DAYS` | 30 | 超過這麼久沒人看的刪掉 |
 

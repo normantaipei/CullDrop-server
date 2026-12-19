@@ -20,6 +20,8 @@ Culldrop 伺服器：一台伺服器、多本相簿。
   CULLDROP_NAS_DIR         NAS 掛載點；設了就把收到的檔案備份到 <NAS>/<相簿>/，手機等備份完才刪檔。
                            目錄裡要有 .culldrop-nas 標記檔才算掛上（沒掛上時掛載點是空資料夾，不能寫進去當備份）
   CULLDROP_NAS_POLL        沒工作時多久看一次（秒，預設 5）
+  CULLDROP_RENDER_BACKFILL 背景補算調色版：伺服器閒著的時候把調過色、還沒算的照片一張一張算好，返圖頁不用點開就能下載。
+                           數字是多久巡一次（秒，預設 60）；0 = 關掉，有人要才算
   CULLDROP_RETOUCH         設 1 才開返圖頁的修容（捏臉）。拿得到分享連結的人都能改，所以預設不開。
                            瀏覽器找臉用的模型（MediaPipe，約 45MB）第一次有人開修容時由伺服器下載到 <資料目錄>/vendor，伺服器要能連外網
 """
@@ -780,6 +782,8 @@ def nas_summary(con) -> dict:
 async def lifespan(_app):
     if NAS_DIR is not None:
         threading.Thread(target=nas_worker, daemon=True, name="nas").start()
+    if RENDER_BACKFILL > 0:
+        threading.Thread(target=backfill_worker, daemon=True, name="render-backfill").start()
     yield
 
 
@@ -1801,6 +1805,8 @@ def _quote(s: str) -> str:
 RENDER_WORKERS = max(1, int(os.environ.get("CULLDROP_RENDER_WORKERS", "1")))                # 整台同時渲染幾張（一張 60MP 約 1 GB）
 RENDER_CACHE_BYTES = int(float(os.environ.get("CULLDROP_RENDER_CACHE_GB", "20")) * 1024**3)  # 成品總量上限，超過從最久沒用的刪
 RENDER_CACHE_DAYS = float(os.environ.get("CULLDROP_RENDER_CACHE_DAYS", "30"))              # 多久沒人看就刪
+RENDER_BACKFILL = float(os.environ.get("CULLDROP_RENDER_BACKFILL", "60"))                  # 背景補算多久巡一次（秒）；0 = 不補
+BACKFILL_GRACE = 120                # 剛存的調色先等 app 的預覽傳上來（校正要用），等這麼久還沒有就直接算
 RENDER_ERR_HOURS = 1                # 失敗紀錄留多久（過了再要就重做）
 EXPORT_KEEP_HOURS = 24              # 打包工作留多久
 RENDER_KINDS = {"o": 0, "p": PREVIEW_EDGE}
@@ -1989,6 +1995,140 @@ def render_enqueue(album_id: int, photo_id: str, info: dict, retry: bool = False
     _enqueue(base, lambda: _run_job(base, done, _render_work(album_id, photo_id, look, info["recipe"], rtouch)))
 
 
+# ---------- 背景補算 ----------
+# 調色版原本是有人點開（或按打包）才算：舊相簿裡調過色的照片，要一張一張點開等才下載得到。
+# 這裡在背景把「現在這份編輯還沒有調色版」的照片補上。規則：
+# - 整台只有一個行程在補（uvicorn 開兩個 worker，搶 backfill.lock），一次一張，不進排隊。
+# - 有人在等（點開照片、打包、修容輸出都會留 .queued）就先讓：補算只在沒人排隊的時候拿下一張。
+# - 快取快滿、磁碟快滿就停：再算下去清理會把別的刪掉，等於白算。
+# - 剛存的調色先等一下 app 的預覽（照它校正白平衡），不然算完預覽才到又要重算一次。
+
+_backfill_failed: set = set()      # 這次開機補算失敗過的（照片太大、讀不出來…），不要每小時再撞一次
+
+
+def _someone_waiting() -> bool:
+    """有沒有別人排著要算（調色版或修容輸出）。行程已經不在的 .queued 是當掉留下的，順手清掉"""
+    for folder in (render_dir(), DATA_DIR / "retouch"):
+        for q in folder.glob("*/*.queued") if folder.is_dir() else ():
+            if _pid_alive(q):
+                return True
+            _unlink(q)
+    return False
+
+
+def render_cache_bytes() -> int:
+    total = 0
+    for f in render_dir().glob("*/*.jpg") if render_dir().is_dir() else ():
+        try:
+            total += f.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def backfill_pending(grace: float = BACKFILL_GRACE) -> list:
+    """還沒有調色版的照片：[(album_id, photo_id, info)]。同時把現在用得到的調色版的時間更新，免得被「太久沒人看」清掉"""
+    now, out = time.time(), []
+    with db() as con:
+        albums = [r["id"] for r in con.execute("SELECT id FROM albums ORDER BY id DESC")]     # 新的相簿先
+        for album_id in albums:
+            present = {r["photo_id"] for r in con.execute("SELECT photo_id FROM photos WHERE album_id=?", (album_id,))}
+            for photo_id, info in render_infos(con, album_id).items():
+                if photo_id not in present:
+                    continue
+                look = info["look"]
+                done = render_path(album_id, photo_id, look, "o")
+                if done.exists():
+                    try:
+                        if now - done.stat().st_mtime > 86400:
+                            os.utime(done)
+                    except OSError:
+                        pass
+                    continue
+                if (album_id, photo_id, done.name) in _backfill_failed:
+                    continue
+                if not render_reference(album_id, photo_id, look) and now - (info.get("at") or 0) < grace:
+                    continue
+                if render_state(album_id, photo_id, look)[0] != "none":
+                    continue
+                out.append((album_id, photo_id, info))
+    return out
+
+
+def backfill_blocked() -> Optional[str]:
+    """現在不該補算的原因（沒有就回 None）"""
+    if render_cache_bytes() > RENDER_CACHE_BYTES * 0.85:
+        return f"調色版快取快滿了（上限 {RENDER_CACHE_BYTES / 1024**3:.0f} GB，CULLDROP_RENDER_CACHE_GB 可以調大）"
+    if shutil.disk_usage(DATA_DIR).free < MIN_FREE + (1 << 30):
+        return "磁碟空間快不夠了"
+    return None
+
+
+def backfill_one(album_id: int, photo_id: str, info: dict) -> str:
+    """算一張（已經有別人在算、算好了就不重做）。回傳做完的狀態"""
+    look, base = info["look"], render_base(album_id, photo_id, info["look"])
+    done = render_path(album_id, photo_id, look, "o")
+    rtouch = (info["retouch"], info["retouch_state"]) if info.get("retouch") else None
+    base.parent.mkdir(parents=True, exist_ok=True)
+    _run_job(base, done, _render_work(album_id, photo_id, look, info["recipe"], rtouch))
+    st, reason = _file_state(done, base)
+    if st == "failed" and reason != "source_missing":
+        _backfill_failed.add((album_id, photo_id, done.name))
+    return st
+
+
+def backfill_once(grace: float = BACKFILL_GRACE, limit: Optional[int] = None, wait=None, started=None) -> dict:
+    """巡一遍：把還沒有調色版的補上。wait()：輪到下一張之前先等沒人排隊；started(幾張)：有東西要補時先說一聲（背景執行緒用）。
+    回傳 {"pending": 巡的時候還缺幾張, "done": 這次算好幾張, "failed": 幾張失敗, "blocked": 停下來的原因或 None}"""
+    todo = backfill_pending(grace)
+    out = {"pending": len(todo), "done": 0, "failed": 0, "blocked": None}
+    if todo and started:
+        started(len(todo))
+    for album_id, photo_id, info in todo[:limit]:
+        if wait:
+            wait()
+        out["blocked"] = backfill_blocked()
+        if out["blocked"]:
+            break
+        # 排到的時候編輯可能又改了、照片可能刪了：重查一次，不是原本那一份就跳過（下一輪會看到新的）
+        with db() as con:
+            now = render_infos(con, album_id).get(photo_id)
+        if not now or now["look"] != info["look"] or render_state(album_id, photo_id, info["look"])[0] != "none":
+            continue
+        st = backfill_one(album_id, photo_id, now)
+        out["done" if st == "done" else "failed"] += 1
+    return out
+
+
+def backfill_worker():
+    render_dir().mkdir(parents=True, exist_ok=True)
+    lock = open(render_dir() / "backfill.lock", "w")
+    while True:                         # 整台只要一個行程補；拿著鎖的行程不在了，另一個會接手
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            time.sleep(30)
+
+    def wait_idle():
+        time.sleep(0.5)                 # 剛算完一張：先讓在等的人搶到位子
+        while _someone_waiting():
+            time.sleep(1)
+
+    time.sleep(min(RENDER_BACKFILL, 20))
+    said = None
+    while True:
+        try:
+            r = backfill_once(wait=wait_idle, started=lambda n: said or print(f"backfill: 有 {n} 張調色版要補算", flush=True))
+            note = r["blocked"] or (f"補算了 {r['done']} 張調色版" + (f"，{r['failed']} 張做不出來" if r["failed"] else "") if r["done"] or r["failed"] else None)
+            if note and note != said:
+                print(f"backfill: {note}", flush=True)
+            said = note if r["blocked"] else None
+        except Exception as e:
+            print(f"backfill: {e!r}", flush=True)
+        time.sleep(RENDER_BACKFILL)
+
+
 def retouch_enqueue(album_id: int, photo_id: str, commit: str, state: dict):
     o = retouch_path(album_id, photo_id, commit, "o")
     if retouch_state_file(album_id, photo_id, commit)[0] != "none":
@@ -2002,10 +2142,10 @@ def render_infos(con, album_id: int) -> dict:
     rheads = retouch_active(con, album_id, with_state=True)
     out = {}
     for photo_id, dev in heads.items():
-        row = con.execute("SELECT recipe FROM develop_commits WHERE album_id=? AND id=?", (album_id, dev)).fetchone()
+        row = con.execute("SELECT recipe, created_at FROM develop_commits WHERE album_id=? AND id=?", (album_id, dev)).fetchone()
         rt = rheads.get(photo_id)
         out[photo_id] = {"develop": dev, "recipe": json.loads(row["recipe"]), "retouch": rt[0] if rt else None,
-                         "retouch_state": rt[1] if rt else None, "look": look_id(dev, rt[0] if rt else "")}
+                         "retouch_state": rt[1] if rt else None, "look": look_id(dev, rt[0] if rt else ""), "at": row["created_at"]}
     return out
 
 

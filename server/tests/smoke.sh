@@ -33,7 +33,7 @@ V=$TMP/data/vendor/mediapipe-1.2.3; mkdir -p $V
 for f in vision_wasm_internal.js vision_wasm_internal.wasm face_landmarker.task blaze_face_short_range.tflite pose_landmarker_full.task selfie_multiclass_256x256.tflite; do echo "fake $f" > $V/$f; done
 echo 'ORIGINAL url:"https://odml.pa.googleapis.com/v1/log"' > $V/vision_bundle.mjs; echo 'PATCHED' > $V/vision_bundle.mjs.nolog
 
-(cd "$ROOT/server" && CULLDROP_DATA=$TMP/data CULLDROP_NAS_DIR=$TMP/nas CULLDROP_NAS_POLL=0.2 CULLDROP_TRUSTED_PROXIES=127.0.0.1 CULLDROP_DEVICE_TOKENS="iphone:devtok,ipad:tok2" CULLDROP_PUBLIC_URL=https://photos.test CULLDROP_RETOUCH=1 CULLDROP_WEB=$ROOT/web \
+(cd "$ROOT/server" && CULLDROP_RENDER_BACKFILL=0 CULLDROP_DATA=$TMP/data CULLDROP_NAS_DIR=$TMP/nas CULLDROP_NAS_POLL=0.2 CULLDROP_TRUSTED_PROXIES=127.0.0.1 CULLDROP_DEVICE_TOKENS="iphone:devtok,ipad:tok2" CULLDROP_PUBLIC_URL=https://photos.test CULLDROP_RETOUCH=1 CULLDROP_WEB=$ROOT/web \
   $PY -m uvicorn app.main:app --host 127.0.0.1 --port $PORT > $TMP/server.log 2>&1 &)
 trap 'pkill -f "uvicorn app.main:app --host 127.0.0.1 --port $PORT"; cp $TMP/server.log /tmp/smoke_server.log 2>/dev/null; rm -rf "$TMP"' EXIT
 for i in {1..40}; do curl -s $B/healthz >/dev/null && break; sleep 0.25; done
@@ -770,6 +770,39 @@ ref = Image.open('$TMP/mlook.jpg').convert('RGB')
 d = lambda f: float(np.abs(np.asarray(Image.open(f).convert('RGB').resize((96, 64), Image.BOX), np.float32) - np.asarray(ref.resize((96, 64), Image.BOX), np.float32)).mean())
 plain, match = d('$TMP/raw_plain.jpg'), d('$TMP/raw_match.jpg')
 print(match < 4 and plain > 3 * match or (plain, match))")" True "calibrated render matches the app preview (uncalibrated one is far off)"
+# 背景補算：不用點開，伺服器自己把還沒有調色版的照片算好（主伺服器關著補算，這裡直接叫同一段程式）
+BF() { (cd "$ROOT/server" && env CULLDROP_DATA=$TMP/data CULLDROP_DEVICE_TOKENS=iphone:devtok "$@" $PY -c "
+import json, sys
+import app.main as m
+print(json.dumps(eval(sys.argv[1])))" "$BFX"); }
+BFX='m.backfill_once(grace=0)'; chk "$(BF | j '(d["pending"], d["done"])')" "(0, 0)" "backfill: everything already rendered → nothing to do"
+dv '{"recipe":{"version":1,"source":"image","basic":{"exposure":0.5,"contrast":10}}}' >/dev/null
+BL=$(curl -s $RR | j 'd["look"]')
+chk "$(curl -s $RR | j 'd["state"]')" none "a new edit has no edited version yet"
+BFX='m.backfill_once()'; chk "$(BF | j '(d["pending"], d["done"])')" "(0, 0)" "backfill waits for the app preview of a fresh edit"
+BFX='m.backfill_once(grace=0)'; chk "$(BF CULLDROP_RENDER_CACHE_GB=0 | j '(d["pending"], d["done"], bool(d["blocked"]))')" "(1, 0, True)" "backfill stops when the cache is full"
+BFX='m.backfill_once(grace=0)'; chk "$(BF | j '(d["pending"], d["done"], d["failed"], d["blocked"])')" "(1, 1, 0, None)" "backfill renders the missing edited version"
+chk "$(curl -s $RR | j 'd["state"]')" done "…without anyone opening the photo"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("render_ready") for p in d["photos"] if p["id"] == "'$RP'"]')" "[True]" "…and the listing says it's ready to download"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/render/$BL/o/$RP)" 200 "…and it downloads"
+BFX='m.backfill_once(grace=0)'; chk "$(BF | j '(d["pending"], d["done"])')" "(0, 0)" "a second pass has nothing left"
+# 有人在排隊就讓：別的行程留的 .queued（行程還在）算有人在等；行程不在了的是當掉留下的，不算，順手清掉
+mkdir -p $TMP/data/render/zz
+BFX='(open("'$TMP'/data/render/zz/x.queued", "w").write(str(__import__("os").getpid())), m._someone_waiting())[1]'; chk "$(BF)" true "backfill yields while someone is queued"
+echo 999999 > $TMP/data/render/zz/x.queued
+BFX='m._someone_waiting()'; chk "$(BF)" false "a .queued left by a dead process doesn't block it"
+chk "$(ls $TMP/data/render/zz/ | grep -c .)" 0 "…and is cleaned up"
+rmdir $TMP/data/render/zz
+# 背景執行緒本身：另外起一台開著補算的伺服器（同一個資料目錄），存一筆新的調色、傳預覽，不點開它也會算好
+dv '{"recipe":{"version":1,"source":"image","basic":{"exposure":-0.3}}}' >/dev/null
+BDH=$(curl -s -H "$T" $DU | j 'd["commits"][0]["id"]'); BRH=$(curl -s $RU | j 'd["head"] if d["state"] else ""')
+curl -s -o /dev/null -H "$T" -X POST --data-binary @$TMP/mlook.jpg "$B/api/share/$RK/look/$RP?develop=$BDH&retouch=$BRH"
+chk "$(curl -s $RR | j 'd["state"]')" none "new edit with a preview, not rendered yet"
+BPORT=$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")
+(cd "$ROOT/server" && CULLDROP_RENDER_BACKFILL=0.5 CULLDROP_DATA=$TMP/data CULLDROP_DEVICE_TOKENS="iphone:devtok" $PY -m uvicorn app.main:app --host 127.0.0.1 --port $BPORT > $TMP/backfill.log 2>&1 &)
+chk "$(waitdone $RR 'd["state"]')" done "the background thread renders it by itself"
+pkill -f "uvicorn app.main:app --host 127.0.0.1 --port $BPORT"
+chk "$(grep -c 'backfill: ' $TMP/backfill.log)" 2 "…and says so in the log (how many to do, how many done)"
 EJ=$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')
 chk "${#EJ}" 16 "export makes a job"
 chk "$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')" "$EJ" "the same photos + edits = the same job"
