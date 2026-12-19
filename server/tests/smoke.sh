@@ -182,7 +182,7 @@ R=$(curl -s -X PUT -H "$T" -H 'Content-Type: application/json' -d '{"name":"W","
 WK=$(echo $R | j 'd["share_key"]')
 
 echo "— 版本：app 靠它知道伺服器要不要更新"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 7 "api level reported"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 8 "api level reported"
 
 echo "— 人物同步：名字 → 照片，帶版本寫入"
 FT=$B/api/manage/albums/cos_2026/face-tags; T2="Authorization: Bearer tok2"
@@ -219,7 +219,7 @@ F1=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA1; F2=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA2
 fpost() { curl -s -o $TMP/fs.json -w '%{http_code}' -X POST -H "$1" -H 'Content-Type: application/json' -d "$2" $FS; }
 chk "$(curl -s -o /dev/null -w '%{http_code}' $FS)" 401 "face sync needs token"
 chk "$(curl -s -H "$T" $FS | j '(d["epoch"], d["seq"], d["more"], d["records"])')" "('', 0, False, [])" "empty at first"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 7 "api level 7 (reported)"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 8 "api level 8 (reported)"
 NOPE=$(printf 'f%.0s' {1..64})
 chk "$(fpost "$T" "{\"source\":\"one\",\"epoch\":\"\",\"people\":[{\"id\":\"$P1\",\"name\":\" Saki \",\"created\":1},{\"id\":\"bad\"}],\"scans\":[{\"photo\":\"$J2\",\"faces\":[{\"id\":\"$F1\",\"person\":\"$P1\",\"vector\":\"AAEC\",\"box\":[0.1,0.2,0.3,0.4]},{\"id\":\"$F2\",\"person\":\"nope\"}]},{\"photo\":\"$NOPE\",\"faces\":[]}]}")" 200 "first scan accepted"
 EPF=$(j 'd["epoch"]' < $TMP/fs.json)
@@ -347,7 +347,7 @@ R=$(curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Conte
 chk "$(echo $R | j 'd["album"]')" "2026_11_15_殘星會" "chinese album name kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["tags"]')" "['人像', 'AI_VISION']" "chinese tags kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["creator"]')" "諾曼" "chinese creator kept"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 7 "api level 7"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 8 "api level 8"
 # 舊版 app 造成的分裂：同一場被拆成兩本，用工具併回來
 SZ=$(stat -f %z $TMP/zh8.jpg)
 curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Content-Range: bytes 0-$((SZ-1))/$SZ" \
@@ -815,6 +815,30 @@ BPORT=$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0)); 
 chk "$(waitdone $RR 'd["state"]')" done "the background thread renders it by itself"
 pkill -f "uvicorn app.main:app --host 127.0.0.1 --port $BPORT"
 chk "$(grep -c 'backfill: ' $TMP/backfill.log)" 2 "…and says so in the log (how many to do, how many done)"
+# app 算好的全尺寸成品：傳上來之後就用它，不用伺服器算的近似版（清晰度這類伺服器不做的效果也都在）
+dv '{"recipe":{"version":1,"source":"raw","basic":{"exposure":0.2,"temperature":4200,"clarity":30}}}' >/dev/null
+FDH=$(curl -s -H "$T" $DU | j 'd["commits"][0]["id"]'); FRH=$(curl -s $RU | j 'd["head"] if d["state"] else ""'); FL=$(curl -s $RR | j 'd["look"]')
+FU="$B/api/share/$RK/final/$RP"
+curl -s -o /dev/null -X POST $RR; chk "$(waitdone $RR 'd["state"]')" done "the server's own version of this edit"
+chk "$(curl -s $RR | j '(d["tag"][:1], "clarity" in d["skipped"])')" "('v', True)" "…is an approximation: clarity is skipped"
+chk "$(curl -s -o /dev/null -w '%{http_code}' "$B/media/$RK/render/$FL/o/$RP?v=app")" 404 "?v=app only serves what the app uploaded: nothing yet → 404"
+$PY -c "from PIL import Image; Image.effect_noise((3000, 2000), 40).convert('RGB').save('$TMP/final.jpg', 'JPEG', quality=92)"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -X POST --data-binary @$TMP/final.jpg "$FU?develop=$FDH&retouch=$FRH")" 401 "uploading the finished photo needs the device token"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -X POST --data-binary @$TMP/final.jpg "$FU?develop=000000000000&retouch=$FRH")" 409 "a finished photo of an older edit is refused"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -X POST --data-binary 'not a jpeg' "$FU?develop=$FDH&retouch=$FRH")" 400 "a broken file is refused"
+chk "$(curl -s $RR | j 'd["tag"][:1]')" v "…and refused uploads change nothing"
+chk "$(curl -s -H "$T" -X POST --data-binary @$TMP/final.jpg "$FU?develop=$FDH&retouch=$FRH" | j '(d["look"], d["tag"])')" "('$FL', 'app')" "the app uploads its finished photo"
+chk "$(curl -s $RR | j '(d["tag"], d["state"], d["skipped"], d["urls"]["o"][-6:])')" "('app', 'done', [], '?v=app')" "now the edited version is the app's: done, nothing skipped"
+chk "$(curl -s "$B$(curl -s $RR | j 'd["urls"]["o"]')" | shasum -a 256 | cut -c1-16)" "$(shasum -a 256 $TMP/final.jpg | cut -c1-16)" "the download is byte for byte what the app uploaded"
+chk "$(curl -s -D - -o /dev/null "$B/media/$RK/render/$FL/o/$RP?v=app" | grep -ci '_edit.jpg')" 1 "…also with ?v=app, as <name>_edit.jpg"
+chk "$(curl -s $B/media/$RK/render/$FL/p/$RP | $PY -c "import sys,io; from PIL import Image; im = Image.open(io.BytesIO(sys.stdin.buffer.read())); print(im.size, im.format)")" "(2048, 1365) JPEG" "…with a 2048 preview made from it"
+chk "$(curl -s $B/api/share/$RK | j '[(p.get("render_ready"), p.get("render_v")) for p in d["photos"] if p["id"] == "'$RP'"]')" "[(True, 'app')]" "the listing points at the app's version"
+BFX='m.backfill_once(grace=0)'; chk "$(BF | j '(d["pending"], d["done"])')" "(0, 0)" "backfill leaves it alone"
+BFX='(m.render_sweep(force=True), 0)[1]'; BF >/dev/null
+chk "$(ls $TMP/data/render/*/ | grep "_${FL}_" | grep -c '_app_o.jpg')" 1 "cleanup keeps it"
+dv '{"recipe":{"version":1,"source":"image","basic":{"exposure":0.1}}}' >/dev/null
+chk "$(curl -s $RR | j '(d["tag"][:1], d["state"])')" "('v', 'none')" "a new edit: the old finished photo no longer applies"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 8 "server API 8"
 EJ=$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')
 chk "${#EJ}" 16 "export makes a job"
 chk "$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')" "$EJ" "the same photos + edits = the same job"

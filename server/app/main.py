@@ -97,7 +97,11 @@ UPLOAD_STALE_SEC = 6 * 3600   # 沒動靜的半成品上傳多久後清掉
 #   7 = 伺服器照調色紀錄算圖（develop.py，只照 JPG、只做逐像素的項目）：/api/share/{key}/render/{photo_id}（不用 token，
 #       回配方、skipped、狀態 queued/rendering/done/failed）、/media/{key}/render/{look}/{o|p}/{photo_id}、
 #       打包下載 /api/share/{key}/export（先排隊做好再打包）。相簿清單多 "render_ready"。app 不用改，舊版照舊能用
-SERVER_API = 7
+#   8 = 收 app 算好的全尺寸成品（POST /api/share/{key}/final/{photo_id}?develop=&retouch=，要裝置 token）：app 存到「照片」時
+#       本來就會算一張全尺寸的，順手傳上來。有它就不用伺服器自己算的近似版：返圖頁下載到的和 app 裡看到的一樣，
+#       別台裝置要「編輯後的樣子」也直接抓這張（/media/{key}/render/{look}/o/{photo_id}?v=app，沒有就 404）。
+#       調色版的 "tag"、相簿清單的 "render_v" 這時是 "app"
+SERVER_API = 8
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 SLUG_RE = re.compile(r"^[\w.\-]{1,100}$")
@@ -1827,9 +1831,20 @@ def render_reference(album_id: int, photo_id: str, look: str) -> Optional[Path]:
     return path if path.exists() else None
 
 
+FINAL_TAG = "app"                    # app 自己算好傳上來的全尺寸成品
+FINAL_MAX_BODY = 200 * 1024 * 1024   # 6100 萬像素、品質 95 的 JPG 大約 30～60 MB，留寬一點
+
+
+def final_path(album_id: int, photo_id: str, look: str, kind: str = "o") -> Path:
+    return render_dir() / photo_id[:2] / f"{photo_id}_{album_id}_{look}_{FINAL_TAG}_{kind}.jpg"
+
+
 def render_tag(album_id: int, photo_id: str, look: str) -> str:
-    """調色版的版本標記：管線版本，有 app 的預覽可以校正再加 m。檔名和網址（?v=）都帶著它：
-    預覽比調色版晚到的話標記會變，之前沒校正的那一份（和瀏覽器快取的）就不會再被用到，下次要的時候重做。"""
+    """調色版的版本標記。"app" = app 自己算好傳上來的成品（有它就用它，伺服器不另外算）；
+    不然是管線版本，有 app 的預覽可以校正再加 m。檔名和網址（?v=）都帶著它：
+    標記一變（預覽晚到、成品傳上來），之前那一份（和瀏覽器快取的）就不會再被用到。"""
+    if final_path(album_id, photo_id, look).exists():
+        return FINAL_TAG
     return f"v{dev_render.VERSION}" + ("m" if render_reference(album_id, photo_id, look) else "")
 
 
@@ -2153,6 +2168,8 @@ def render_json(key: str, album_id: int, photo_id: str, info: Optional[dict]) ->
     out = {"photo_id": photo_id, "develop": info["develop"], "retouch": info["retouch"], "look": info["look"],
            "version": dev_render.VERSION, "tag": tag, "recipe": info["recipe"],
            **dev_render.analyze(info["recipe"], matched=tag.endswith("m")), "state": st}
+    if tag == FINAL_TAG:
+        out["skipped"] = []      # app 自己算的：所有效果都在
     if reason:
         out["reason"] = reason
     if st == "done":
@@ -2186,14 +2203,15 @@ def render_post(key: str, photo_id: str):
 
 
 @app.api_route("/media/{key}/render/{look}/{kind}/{photo_id}", methods=["GET", "HEAD"])
-def render_media(key: str, look: str, kind: str, photo_id: str):
-    """調色版（o 原尺寸 JPG，下載檔名 <原檔名>_edit.jpg；p 長邊 2048）。網址帶 look，內容不變。"""
+def render_media(key: str, look: str, kind: str, photo_id: str, v: str = ""):
+    """調色版（o 原尺寸 JPG，下載檔名 <原檔名>_edit.jpg；p 長邊 2048）。網址帶 look，內容不變。
+    ?v=app：只要 app 傳上來的成品，沒有就 404（app 用：有成品才抓，不然自己算，不拿伺服器的近似版）。"""
     if kind not in RENDER_KINDS or not COMMIT_RE.match(look) or not SHA_RE.match(photo_id):
         raise HTTPException(404)
     with db() as con:
         a = develop_photo(con, key, photo_id)
         r = con.execute("SELECT filename FROM photos WHERE album_id=? AND photo_id=?", (a["id"], photo_id)).fetchone()
-    path = render_path(a["id"], photo_id, look, kind)
+    path = final_path(a["id"], photo_id, look, kind) if v == FINAL_TAG else render_path(a["id"], photo_id, look, kind)
     if not path.exists():
         raise HTTPException(404, "調色版還沒做好")
     try:
@@ -2949,6 +2967,67 @@ async def look_upload(key: str, photo_id: str, request: Request, develop: str = 
 
     await run_in_threadpool(save)
     return {"look": look}
+
+
+@app.post("/api/share/{key}/final/{photo_id}")
+async def final_upload(key: str, photo_id: str, request: Request, develop: str = "", retouch_head: str = Query("", alias="retouch"),
+                       authorization: Optional[str] = Header(None)):
+    """app 算好的全尺寸成品（調色＋修容＋裁切的 JPG）。?develop=、?retouch= 是算這張時用的那兩筆，
+    要和伺服器現在的一樣，不然是舊的，回 409。收下之後這張照片的調色版就是它（tag = "app"），伺服器不再另外算。"""
+    require_device(request, authorization)
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > FINAL_MAX_BODY:
+        raise HTTPException(413, "資料太大")
+
+    def current():
+        with db() as con:
+            a = develop_photo(con, key, photo_id)
+            return a, develop_heads(con, a["id"]).get(photo_id), retouch_active(con, a["id"]).get(photo_id) or ""
+
+    a, dev, cur = current()
+    if not dev or dev != develop or cur != retouch_head:
+        raise HTTPException(409, "編輯已經有新的版本")
+    if shutil.disk_usage(DATA_DIR).free - int(declared or 0) < MIN_FREE:
+        raise HTTPException(507, "伺服器磁碟空間不足")
+    look = look_id(dev, cur)
+    dst = final_path(a["id"], photo_id, look)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.{secrets.token_hex(4)}.up")
+    size = 0
+    try:
+        with open(tmp, "wb") as f:           # 幾十 MB：邊收邊寫檔，不整份放記憶體
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > FINAL_MAX_BODY:
+                    raise HTTPException(413, "資料太大")
+                f.write(chunk)
+
+        def save():
+            try:
+                with Image.open(tmp) as im:
+                    if im.format != "JPEG":
+                        raise ValueError("not jpeg")
+                    im.draft("RGB", (PREVIEW_EDGE, PREVIEW_EDGE))     # 預覽用縮小解碼就好，不用把 6100 萬像素整張解開
+                    small = ImageOps.exif_transpose(im).convert("RGB")
+                    small.thumbnail((PREVIEW_EDGE, PREVIEW_EDGE), Image.LANCZOS)
+                    ptmp = _sib(final_path(a["id"], photo_id, look, "p"), ".tmp")
+                    small.save(ptmp, "JPEG", quality=88)
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(400, "成品圖讀不出來")
+            # 收檔的這段時間編輯可能又改了：再對一次，不是現在這一份就不要
+            _, dev2, cur2 = current()
+            if dev2 != dev or cur2 != cur:
+                _unlink(ptmp)
+                raise HTTPException(409, "編輯已經有新的版本")
+            os.replace(ptmp, final_path(a["id"], photo_id, look, "p"))
+            os.replace(tmp, dst)             # o 最後換上：o 在就代表整份收好了
+
+        await run_in_threadpool(save)
+    finally:
+        _unlink(tmp)
+    return {"look": look, "tag": FINAL_TAG, "bytes": size}
 
 
 @app.api_route("/media/{key}/look/{look}/{kind}/{photo_id}", methods=["GET", "HEAD"])

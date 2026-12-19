@@ -1,4 +1,4 @@
-# 網頁調色（伺服器算圖）API — SERVER_API 7
+# 網頁調色（伺服器算圖）API — SERVER_API 7、8
 
 app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照同一套公式算出調色版，返圖頁不用 token 就能查狀態、看預覽、下載單張和打包。
 這一期只讀不寫：網頁不能改配方。
@@ -43,6 +43,20 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
    zip 內：每張原檔 + 有調色的 `<原檔名>_edit.jpg`（失敗的只有原檔）+ 只有修容沒調色的 `<原檔名>_retouch.jpg`。
 
 舊的 `GET /api/share/{key}/zip` 不變；有已做好的調色版會一起放 `_edit.jpg`，但不會臨時算圖。
+
+## app 傳上來的全尺寸成品（SERVER_API 8）
+
+伺服器算的調色版是近似（相機 JPG 當底、清晰度這類不做）。app 存到「照片」時本來就會用 RAW 算一張全尺寸的，順手傳上來，
+之後這張照片的調色版就是它：
+
+`POST /api/share/{key}/final/{photo_id}?develop=<調色最新那一筆>&retouch=<修容最新那一筆，沒有就空的>`（要裝置 token，body 是 JPG，上限 200 MB）
+- 兩筆要和伺服器現在的一樣，不然回 409「編輯已經有新的版本」；不是 JPG 回 400；空間不夠回 507。
+- 成功回 `{"look", "tag": "app", "bytes"}`。伺服器另外做一張長邊 2048 的預覽。
+- 之後 `render` 的 `tag` 是 `"app"`、`state` 是 `done`、`skipped` 是空的；相簿 JSON 的 `render_v` 是 `"app"`；
+  `/media/{key}/render/{look}/{o|p}/{photo_id}` 回的就是這張（`o` 和上傳的位元組完全一樣）。伺服器不會再為這份編輯另外算，背景補算也跳過。
+- `GET /media/{key}/render/{look}/o/{photo_id}?v=app`：只要 app 傳的成品，沒有就 404（就算伺服器自己算的那份在也是 404）。
+  app 用它判斷：有成品就直接抓，不用下載 RAW 重算；沒有才自己算。
+- 編輯一改（調色或修容多一筆），look 換了，這張成品就不再適用；30 天後清掉。
 
 ## 背景補算
 
