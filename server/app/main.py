@@ -1803,8 +1803,9 @@ def _quote(s: str) -> str:
 # <base>_o.jpg 做好了、<base>.err 失敗（內容是原因代碼）。同時渲染的張數用 slot 檔鎖限制，跨 worker 算。
 
 RENDER_WORKERS = max(1, int(os.environ.get("CULLDROP_RENDER_WORKERS", "1")))                # 整台同時渲染幾張（一張 60MP 約 1 GB）
-RENDER_CACHE_BYTES = int(float(os.environ.get("CULLDROP_RENDER_CACHE_GB", "20")) * 1024**3)  # 成品總量上限，超過從最久沒用的刪
-RENDER_CACHE_DAYS = float(os.environ.get("CULLDROP_RENDER_CACHE_DAYS", "30"))              # 多久沒人看就刪
+# 調色版是成品，不是可以隨時丟的快取：現在這份編輯的調色版一直留著（照片刪了、編輯改了才跟著走）。
+RENDER_CACHE_BYTES = int(float(os.environ.get("CULLDROP_RENDER_CACHE_GB", "0")) * 1024**3)   # 總量上限；0 = 不限（預設）。設了才會在超過時刪
+RENDER_CACHE_DAYS = float(os.environ.get("CULLDROP_RENDER_CACHE_DAYS", "30"))              # 已經用不到的（編輯改過之前的那一份）留多久
 RENDER_BACKFILL = float(os.environ.get("CULLDROP_RENDER_BACKFILL", "60"))                  # 背景補算多久巡一次（秒）；0 = 不補
 BACKFILL_GRACE = 120                # 剛存的調色先等 app 的預覽傳上來（校正要用），等這麼久還沒有就直接算
 RENDER_ERR_HOURS = 1                # 失敗紀錄留多久（過了再要就重做）
@@ -2000,7 +2001,7 @@ def render_enqueue(album_id: int, photo_id: str, info: dict, retry: bool = False
 # 這裡在背景把「現在這份編輯還沒有調色版」的照片補上。規則：
 # - 整台只有一個行程在補（uvicorn 開兩個 worker，搶 backfill.lock），一次一張，不進排隊。
 # - 有人在等（點開照片、打包、修容輸出都會留 .queued）就先讓：補算只在沒人排隊的時候拿下一張。
-# - 快取快滿、磁碟快滿就停：再算下去清理會把別的刪掉，等於白算。
+# - 磁碟快滿就停（有設總量上限的話，快到上限也停：再算下去清理會把別的刪掉，等於白算）。
 # - 剛存的調色先等一下 app 的預覽（照它校正白平衡），不然算完預覽才到又要重算一次。
 
 _backfill_failed: set = set()      # 這次開機補算失敗過的（照片太大、讀不出來…），不要每小時再撞一次
@@ -2027,7 +2028,7 @@ def render_cache_bytes() -> int:
 
 
 def backfill_pending(grace: float = BACKFILL_GRACE) -> list:
-    """還沒有調色版的照片：[(album_id, photo_id, info)]。同時把現在用得到的調色版的時間更新，免得被「太久沒人看」清掉"""
+    """還沒有調色版的照片：[(album_id, photo_id, info)]"""
     now, out = time.time(), []
     with db() as con:
         albums = [r["id"] for r in con.execute("SELECT id FROM albums ORDER BY id DESC")]     # 新的相簿先
@@ -2039,11 +2040,6 @@ def backfill_pending(grace: float = BACKFILL_GRACE) -> list:
                 look = info["look"]
                 done = render_path(album_id, photo_id, look, "o")
                 if done.exists():
-                    try:
-                        if now - done.stat().st_mtime > 86400:
-                            os.utime(done)
-                    except OSError:
-                        pass
                     continue
                 if (album_id, photo_id, done.name) in _backfill_failed:
                     continue
@@ -2057,8 +2053,8 @@ def backfill_pending(grace: float = BACKFILL_GRACE) -> list:
 
 def backfill_blocked() -> Optional[str]:
     """現在不該補算的原因（沒有就回 None）"""
-    if render_cache_bytes() > RENDER_CACHE_BYTES * 0.85:
-        return f"調色版快取快滿了（上限 {RENDER_CACHE_BYTES / 1024**3:.0f} GB，CULLDROP_RENDER_CACHE_GB 可以調大）"
+    if RENDER_CACHE_BYTES and render_cache_bytes() > RENDER_CACHE_BYTES * 0.85:
+        return f"調色版快到設定的上限了（CULLDROP_RENDER_CACHE_GB={RENDER_CACHE_BYTES / 1024**3:g}；拿掉或設 0 就不限）"
     if shutil.disk_usage(DATA_DIR).free < MIN_FREE + (1 << 30):
         return "磁碟空間快不夠了"
     return None
@@ -2207,8 +2203,26 @@ def render_media(key: str, look: str, kind: str, photo_id: str):
     return FileResponse(path, media_type="image/jpeg", headers=IMMUTABLE, filename=edit_name(r["filename"]) if kind == "o" else None)
 
 
+def render_current() -> Optional[set]:
+    """現在這份編輯對應的調色版（檔名不含 _o.jpg / _p.jpg 的那一段）。查不出來回 None"""
+    try:
+        with db() as con:
+            out = set()
+            for r in con.execute("SELECT id FROM albums"):
+                present = {x["photo_id"] for x in con.execute("SELECT photo_id FROM photos WHERE album_id=?", (r["id"],))}
+                for photo_id, info in render_infos(con, r["id"]).items():
+                    if photo_id in present:
+                        out.add(render_base(r["id"], photo_id, info["look"]).name)
+            return out
+    except Exception as e:
+        print(f"render sweep: {e!r}", flush=True)
+        return None
+
+
 def render_sweep(force: bool = False):
-    """清快取：超過 RENDER_CACHE_DAYS 沒用的刪掉；總量超過 RENDER_CACHE_BYTES 就從最久沒用的刪到 90%。打包工作留 EXPORT_KEEP_HOURS。"""
+    """清理調色版。現在這份編輯的調色版是成品，一直留著；已經用不到的（編輯改過、管線改版、補上校正之前的那一份）
+    超過 RENDER_CACHE_DAYS 沒人拿就刪。有設 RENDER_CACHE_BYTES 才看總量：超過就刪到 90%，先刪用不到的，再從最久沒用的刪。
+    打包工作留 EXPORT_KEEP_HOURS。"""
     now = time.time()
     if not force and now - _render_swept[0] < 600:
         return
@@ -2216,21 +2230,22 @@ def render_sweep(force: bool = False):
     root = render_dir()
     if not root.is_dir():
         return
+    current = render_current()
     items = []
-    for o in root.glob("*/*_o.jpg"):
+    for o in root.glob("*/*_o.jpg") if current is not None else ():      # 查不出哪些還在用就什麼都不刪
         base = o.with_name(o.name[:-6])
         try:
             st = o.stat()
             size = st.st_size + sum(p.stat().st_size for p in (_sib(base, "_p.jpg"),) if p.exists())
         except OSError:
             continue
-        items.append((st.st_mtime, size, base))
-    total = sum(i[1] for i in items)
-    trimming = total > RENDER_CACHE_BYTES
-    for mtime, size, base in sorted(items, key=lambda i: i[0]):
+        items.append((base.name in current, st.st_mtime, size, base))
+    total = sum(i[2] for i in items)
+    trimming = bool(RENDER_CACHE_BYTES) and total > RENDER_CACHE_BYTES
+    for keep, mtime, size, base in sorted(items, key=lambda i: i[:2]):   # 用不到的排前面，再照最後使用時間
         if trimming and total <= RENDER_CACHE_BYTES * 0.9:
             trimming = False
-        if trimming or now - mtime > RENDER_CACHE_DAYS * 86400:
+        if trimming or (not keep and now - mtime > RENDER_CACHE_DAYS * 86400):
             for k in RENDER_KINDS:
                 _unlink(_sib(base, f"_{k}.jpg"))
             total -= size

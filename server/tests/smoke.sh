@@ -780,12 +780,24 @@ dv '{"recipe":{"version":1,"source":"image","basic":{"exposure":0.5,"contrast":1
 BL=$(curl -s $RR | j 'd["look"]')
 chk "$(curl -s $RR | j 'd["state"]')" none "a new edit has no edited version yet"
 BFX='m.backfill_once()'; chk "$(BF | j '(d["pending"], d["done"])')" "(0, 0)" "backfill waits for the app preview of a fresh edit"
-BFX='m.backfill_once(grace=0)'; chk "$(BF CULLDROP_RENDER_CACHE_GB=0 | j '(d["pending"], d["done"], bool(d["blocked"]))')" "(1, 0, True)" "backfill stops when the cache is full"
+BFX='m.backfill_once(grace=0)'; chk "$(BF CULLDROP_RENDER_CACHE_GB=0.000001 | j '(d["pending"], d["done"], bool(d["blocked"]))')" "(1, 0, True)" "backfill stops at the size limit, when one is set"
 BFX='m.backfill_once(grace=0)'; chk "$(BF | j '(d["pending"], d["done"], d["failed"], d["blocked"])')" "(1, 1, 0, None)" "backfill renders the missing edited version"
 chk "$(curl -s $RR | j 'd["state"]')" done "…without anyone opening the photo"
 chk "$(curl -s $B/api/share/$RK | j '[p.get("render_ready") for p in d["photos"] if p["id"] == "'$RP'"]')" "[True]" "…and the listing says it's ready to download"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/render/$BL/o/$RP)" 200 "…and it downloads"
 BFX='m.backfill_once(grace=0)'; chk "$(BF | j '(d["pending"], d["done"])')" "(0, 0)" "a second pass has nothing left"
+# 調色版是成品：現在這份編輯的不會被清掉，就算很久沒人拿、就算沒設上限以外的東西；編輯改過之前的那一份過期才刪
+BCUR=$(ls $TMP/data/render/*/ | grep "_${BL}_" | grep -c '_o.jpg'); BOLD=$(ls $TMP/data/render/*/ | grep -v "_${BL}_" | grep -c '_o.jpg')
+chk "$BCUR $([ $BOLD -ge 1 ] && echo old)" "1 old" "on disk: the current edited version, and ones from earlier edits"
+$PY -c "
+import glob, os, time
+for f in glob.glob('$TMP/data/render/*/*.jpg'): os.utime(f, (time.time() - 90 * 86400,) * 2)"
+BFX='(m.render_sweep(force=True), 0)[1]'; BF >/dev/null
+chk "$(ls $TMP/data/render/*/ | grep "_${BL}_" | grep -c '_o.jpg') $(ls $TMP/data/render/*/ | grep -v "_${BL}_" | grep -c '_o.jpg')" "1 0" "cleanup after 90 unused days: the current version stays, superseded ones go"
+chk "$(curl -s $RR | j 'd["state"]')" done "…still ready to download"
+BFX='(m.render_sweep(force=True), 0)[1]'; BF CULLDROP_RENDER_CACHE_GB=0.000001 >/dev/null
+chk "$(ls $TMP/data/render/*/ | grep -c '_o.jpg')" 0 "only an explicit size limit removes current versions"
+BFX='m.backfill_once(grace=0)'; chk "$(BF | j '(d["pending"], d["done"])')" "(1, 1)" "…and backfill brings it back once the limit is lifted"
 # 有人在排隊就讓：別的行程留的 .queued（行程還在）算有人在等；行程不在了的是當掉留下的，不算，順手清掉
 mkdir -p $TMP/data/render/zz
 BFX='(open("'$TMP'/data/render/zz/x.queued", "w").write(str(__import__("os").getpid())), m._someone_waiting())[1]'; chk "$(BF)" true "backfill yields while someone is queued"
