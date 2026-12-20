@@ -871,6 +871,23 @@ import zipfile, io; from PIL import Image
 z = zipfile.ZipFile('$TMP/shaped.zip'); n = z.namelist()
 print(n, Image.open(io.BytesIO(z.read(n[0]))).size)")" "['RT01_edit.jpg'] (800, 896)" "zip with settings: one shaped file per photo"
 chk "$(ls $TMP/data/render/shaped/*/ | grep -c "${RP}_.*_fb-1x1-bar-11.jpg")" 1 "shaped files are kept for reuse"
+echo "— 連結預覽圖用編輯後的版本"
+curl -s -o /dev/null -H "$T" -H 'Content-Type: application/json' -d '{"stars":5}' $B/api/photos/$RP/rating
+ROG=$(ogurl $RK)
+chk "$(echo $ROG | grep -cE "/og/$RK/$(echo $RP | cut -c1-20)-[0-9a-f]{10}\.jpg$")" 1 "edited cover: the preview URL carries the edit's version"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $ROG)" 200 "…and serves"
+chk "$($PY -c "
+import io, json, urllib.request; from PIL import Image, ImageChops, ImageOps, ImageStat
+get = lambda u: urllib.request.urlopen(u).read()
+og = Image.open(io.BytesIO(get('$ROG'))).convert('RGB')
+p = [x for x in json.loads(get('$B/api/share/$RK'))['photos'] if x['id'] == '$RP'][0]
+edited_url = '$B/media/$RK/look/%s/p/$RP' % p['look'] if p.get('look_ready') else '$B/media/$RK/render/%s/p/$RP' % p['look']
+def diff(u):
+    im = ImageOps.contain(Image.open(io.BytesIO(get(u))).convert('RGB'), og.size)
+    x, y = (og.width - im.width) // 2, (og.height - im.height) // 2
+    return ImageStat.Stat(ImageChops.difference(og.crop((x, y, x + im.width, y + im.height)), im)).mean[0]
+print(diff(edited_url) < diff('$B/media/$RK/p/$RP'))")" True "…made from the edited photo, not the original"
+chk "$(curl -s -D - -o /dev/null $B/og/$RK/$(echo $RP | cut -c1-20)-0000000000.jpg | grep -ci 'no-cache')" 1 "an old version's URL still shows the current one (not cached forever)"
 # 刪照片：紀錄和輸出的檔一起清
 C5=$(rt "{\"parent\":null,\"author\":\"阿明\",\"faces\":{\"faceaaaa\":$FA}}" | j 'd["head"]')
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/retouch/$C5/s/$RP)" 200 "render again after restoring"

@@ -345,8 +345,8 @@ def derived_path(photo_id: str, kind: str) -> Path:
     return DATA_DIR / "derived" / photo_id[:2] / f"{photo_id}_{kind}.{ext}"
 
 
-def og_path(photo_id: str) -> Path:
-    return DATA_DIR / "derived" / photo_id[:2] / f"{photo_id}_og.jpg"
+def og_path(photo_id: str, ver: str = "") -> Path:
+    return DATA_DIR / "derived" / photo_id[:2] / (f"{photo_id}_og_{ver}.jpg" if ver else f"{photo_id}_og.jpg")
 
 
 def upload_tmp(upload_id: str) -> Path:
@@ -399,14 +399,16 @@ def make_derivatives(src: Path, photo_id: str):
     return w, h
 
 
-def make_og(photo_id: str) -> Path:
-    """1200×630 預覽圖：照片完整放中間，兩旁用自己模糊放大填滿，直式照片的臉才不會被切掉。"""
-    dst = og_path(photo_id)
+def make_og(photo_id: str, src: Optional[Path] = None, ver: str = "") -> Path:
+    """1200×630 預覽圖：照片完整放中間，兩旁用自己模糊放大填滿，直式照片的臉才不會被切掉。
+    `src`：用哪一張（調色、修容後的預覽）；沒給用原圖的 2048 預覽。`ver`：那一張的版本（換了就是新檔）"""
+    dst = og_path(photo_id, ver)
     if dst.exists():
         return dst
-    src = derived_path(photo_id, "p")
-    if not src.exists():
-        make_derivatives(original_path(photo_id), photo_id)
+    if src is None:
+        src = derived_path(photo_id, "p")
+        if not src.exists():
+            make_derivatives(original_path(photo_id), photo_id)
     with Image.open(src) as im:
         im = im.convert("RGB")
         canvas = ImageOps.fit(im, OG_SIZE).filter(ImageFilter.GaussianBlur(28))
@@ -543,13 +545,48 @@ def cover_photo(con, album_id: int, visible) -> Optional[str]:
     return next((r["photo_id"] for r in rows if visible is None or r["photo_id"] in visible), None)
 
 
-def og_tags(key: str, title: str, description: str, cover: Optional[str], lang: str) -> str:
+def og_version(con, album_id: int, photo_id: str) -> str:
+    """連結預覽圖用哪一版（和返圖頁格子顯示的同一張）：app 傳上來的調色預覽 l → 伺服器的調色版 r → 修容版 t → 原圖 o。
+    只看檔案在不在、不做圖（開相簿頁時算，要快）。回傳像「l<look>」的版本代號"""
+    info = render_infos(con, album_id).get(photo_id)
+    if info:
+        if look_path(album_id, photo_id, info["look"], "p").exists():
+            return "l" + info["look"]
+        if render_state(album_id, photo_id, info["look"])[0] == "done":
+            return "r" + info["look"]
+    rheads = retouch_active(con, album_id)
+    if photo_id in rheads:
+        return "t" + rheads[photo_id]
+    return "o"
+
+
+def og_source(con, album_id: int, photo_id: str, ver: str) -> Optional[Path]:
+    """版本代號 → 那一張的 2048 預覽（原圖回 None：用原圖的）"""
+    kind, rest = ver[:1], ver[1:]
+    if kind == "l":
+        return look_path(album_id, photo_id, rest, "p")
+    if kind == "r":
+        return render_path(album_id, photo_id, rest, "p")
+    if kind == "t":
+        rheads = retouch_active(con, album_id, with_state=True)
+        if photo_id in rheads and rheads[photo_id][0] == rest:
+            return retouch_files(album_id, photo_id, rest, rheads[photo_id][1])["p"]
+    return None
+
+
+def og_ver_tag(ver: str) -> str:
+    """網址上的版本（短）：原圖不帶，舊連結的網址不變"""
+    return "" if ver == "o" else hashlib.sha256(ver.encode()).hexdigest()[:10]
+
+
+def og_tags(key: str, title: str, description: str, cover: Optional[str], lang: str, ver: str = "") -> str:
     """通訊軟體抓預覽用；網址要完整，沒設 CULLDROP_PUBLIC_URL 就只有文字。"""
     if not PUBLIC_URL:
         return ""
     tags = [("og:type", "website"), ("og:site_name", site_name(lang)), ("og:url", f"{PUBLIC_URL}/a/{key}")]
     if cover:
-        tags += [("og:image", f"{PUBLIC_URL}/og/{key}/{cover[:20]}.jpg"), ("og:image:type", "image/jpeg"),
+        # 網址帶封面 id 和版本：換封面、調色或修容改了就是新網址，通訊軟體才會重抓
+        tags += [("og:image", f"{PUBLIC_URL}/og/{key}/{cover[:20]}{'-' + ver if ver else ''}.jpg"), ("og:image:type", "image/jpeg"),
                  ("og:image:width", str(OG_SIZE[0])), ("og:image:height", str(OG_SIZE[1]))]
     out = [f'<meta property="{k}" content="{html.escape(v)}">' for k, v in tags]
     if cover:
@@ -1032,7 +1069,8 @@ def finalize_upload(row, tmp: Path) -> dict:
         if not in_use:
             for kind in ("s", "t", "p"):
                 _unlink(derived_path(sha, kind))
-            _unlink(og_path(sha))
+            for og in og_path(sha).parent.glob(f"{sha}_og*.jpg"):     # 連結預覽圖（每個版本一張）
+                _unlink(og)
             _unlink(dest)
         _reject(row, tmp, 400, f"無法讀取圖片：{e}")
 
@@ -1460,7 +1498,8 @@ def delete_photo_rows(con, album_id: int, rows) -> int:
         if not con.execute("SELECT 1 FROM photos WHERE photo_id=? LIMIT 1", (photo_id,)).fetchone():
             for kind in ("s", "t", "p"):
                 _unlink(derived_path(photo_id, kind))
-            _unlink(og_path(photo_id))
+            for og in og_path(photo_id).parent.glob(f"{photo_id}_og*.jpg"):     # 連結預覽圖（每個版本一張）
+                _unlink(og)
             _unlink(original_path(photo_id))
             con.execute("DELETE FROM uploads WHERE photo_id=?", (photo_id,))   # 之後可以重傳同一張
             face_forget_photo(con, photo_id)
@@ -3362,23 +3401,33 @@ def album_page(key: str, request: Request):
         a, visible, title = share_view(con, key)
         n = con.execute("SELECT COUNT(*) FROM photos WHERE album_id=?", (a["id"],)).fetchone()[0] if visible is None else len(visible)
         cover = cover_photo(con, a["id"], visible)
+        ver = og_ver_tag(og_version(con, a["id"], cover)) if cover else ""
     description = f"{a['shoot_date'] or ''} · {i18n.photo_count(n, lang)}"
-    return HTMLResponse(_page(title, description, og_tags(key, title, description, cover, lang), lang),
+    return HTMLResponse(_page(title, description, og_tags(key, title, description, cover, lang, ver), lang),
                         headers={"Cache-Control": "no-cache", "Vary": "Accept-Language"})
 
 
 @app.api_route("/og/{key}/{cover}.jpg", methods=["GET", "HEAD"])
 def og_image(key: str, cover: str):
-    """網址帶封面 id：換封面就是新網址，通訊軟體才會重抓；刪掉、停止分享後舊網址都 404。"""
+    """網址帶封面 id（和版本）：換封面、編輯改了就是新網址，通訊軟體才會重抓；刪掉、停止分享後舊網址都 404。
+    預覽圖用和返圖頁格子一樣的那一版（調色、修容後的）。版本對不上（編輯又改了）就給現在這一版，不讓預覽破圖"""
+    cover_id, _, want = cover.partition("-")
     with db() as con:
         a, visible, _ = share_view(con, key)
         current = cover_photo(con, a["id"], visible)
-    if not current or current[:20] != cover:
-        raise HTTPException(404)
+        if not current or current[:20] != cover_id:
+            raise HTTPException(404)
+        ver = og_version(con, a["id"], current)
+        try:
+            src = og_source(con, a["id"], current, ver)
+        except Exception:
+            src, ver = None, "o"
     try:
-        path = make_og(current)
+        path = make_og(current, src if src and src.exists() else None, og_ver_tag(ver) if src and src.exists() else "")
     except Exception:
         raise HTTPException(404)
+    if want != og_ver_tag(ver):
+        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-cache"})
     return FileResponse(path, media_type="image/jpeg", headers=IMMUTABLE)
 
 
