@@ -110,7 +110,7 @@ NAME_RE = re.compile(r"^[\w.\-]{1,40}$")
 UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{20,64}$")
 PERSON_RE = re.compile(r"^[\w\-]{1,64}$")
 UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
-RAW_EXT = {".arw", ".cr2", ".cr3", ".nef", ".nrw", ".raf", ".orf", ".rw2", ".dng", ".pef", ".srw"}
+RAW_EXT = {".arw", ".cr2", ".cr3", ".nef", ".nrw", ".raf", ".orf", ".rw2", ".dng", ".pef", ".srw", ".3fr"}
 JPG_EXT = {".jpg", ".jpeg", ".jpe"}
 
 for sub in ("originals", "derived", "tmp/uploads"):
@@ -451,7 +451,7 @@ def exif_info(path: Path) -> dict:
 
 
 def check_raw(path: Path, name: str):
-    """看檔頭：TIFF（ARW / NEF / DNG / CR2 / PEF / ORF / RW2）、CR3（ISO BMFF）、RAF。"""
+    """看檔頭：TIFF（ARW / NEF / DNG / CR2 / PEF / ORF / RW2 / 3FR）、CR3（ISO BMFF）、RAF。"""
     ext = Path(name).suffix.lower()
     with open(path, "rb") as f:
         head = f.read(16)

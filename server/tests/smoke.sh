@@ -87,6 +87,15 @@ cp $TMP/DSC00002.JPG $TMP/capt0010.JPG
 R=$(put $TMP/capt0010.JPG "cccc0010$(printf '%036d' 0)" wedding_2026)   # EXIF 14:32:00，差 1 秒
 chk "$(curl -s -H "$T" $B/api/manage/albums/wedding_2026 | j 'd["photos"][0]["raw_name"]')" capt0009.ARW "raw_pending paired by time"
 
+echo "— Hasselblad 3FR（TIFF 檔頭）也收、也配對"
+cp $TMP/DSC00002.JPG $TMP/B0000079.JPG
+printf 'II*\000\010\000\000\000' > $TMP/B0000079.3FR; head -c 5000 /dev/zero >> $TMP/B0000079.3FR
+R=$(put $TMP/B0000079.JPG "eeee0079$(printf '%036d' 0)" hassel_2026)
+R=$(put $TMP/B0000079.3FR "eeee0080$(printf '%036d' 0)" hassel_2026)
+chk "$(echo $R | j 'd["complete"]')" True "3fr accepted"
+chk "$(curl -s -H "$T" $B/api/manage/albums/hassel_2026 | j 'd["photos"][0]["raw_name"]')" B0000079.3FR "3fr paired by stem"
+curl -s -o /dev/null -X DELETE -H "$T" $B/api/manage/albums/hassel_2026     # 後面有數相簿的測試
+
 echo "— 分段上傳、續傳、409"
 f=$TMP/DSC00003.JPG; SZ=$(stat -f %z $f); UID3=dddd0003$(printf '%036d' 0); HALF=$((SZ/2))
 head -c $HALF $f > $TMP/part1; tail -c $((SZ-HALF)) $f > $TMP/part2
