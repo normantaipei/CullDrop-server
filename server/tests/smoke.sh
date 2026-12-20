@@ -191,7 +191,7 @@ R=$(curl -s -X PUT -H "$T" -H 'Content-Type: application/json' -d '{"name":"W","
 WK=$(echo $R | j 'd["share_key"]')
 
 echo "— 版本：app 靠它知道伺服器要不要更新"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 8 "api level reported"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 9 "api level reported"
 
 echo "— 人物同步：名字 → 照片，帶版本寫入"
 FT=$B/api/manage/albums/cos_2026/face-tags; T2="Authorization: Bearer tok2"
@@ -228,7 +228,7 @@ F1=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA1; F2=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA2
 fpost() { curl -s -o $TMP/fs.json -w '%{http_code}' -X POST -H "$1" -H 'Content-Type: application/json' -d "$2" $FS; }
 chk "$(curl -s -o /dev/null -w '%{http_code}' $FS)" 401 "face sync needs token"
 chk "$(curl -s -H "$T" $FS | j '(d["epoch"], d["seq"], d["more"], d["records"])')" "('', 0, False, [])" "empty at first"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 8 "api level 8 (reported)"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 9 "api level 9 (reported)"
 NOPE=$(printf 'f%.0s' {1..64})
 chk "$(fpost "$T" "{\"source\":\"one\",\"epoch\":\"\",\"people\":[{\"id\":\"$P1\",\"name\":\" Saki \",\"created\":1},{\"id\":\"bad\"}],\"scans\":[{\"photo\":\"$J2\",\"faces\":[{\"id\":\"$F1\",\"person\":\"$P1\",\"vector\":\"AAEC\",\"box\":[0.1,0.2,0.3,0.4]},{\"id\":\"$F2\",\"person\":\"nope\"}]},{\"photo\":\"$NOPE\",\"faces\":[]}]}")" 200 "first scan accepted"
 EPF=$(j 'd["epoch"]' < $TMP/fs.json)
@@ -356,7 +356,10 @@ R=$(curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Conte
 chk "$(echo $R | j 'd["album"]')" "2026_11_15_殘星會" "chinese album name kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["tags"]')" "['人像', 'AI_VISION']" "chinese tags kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["creator"]')" "諾曼" "chinese creator kept"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 8 "api level 8"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 9 "api level 9"
+# 相簿清單每張帶進伺服器的時間（app「依上傳日期」排序用）：管理 API 和返圖頁的清單都有，是剛才的時間
+chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'all(isinstance(p["uploaded_at"], float) and abs(p["uploaded_at"] - __import__("time").time()) < 600 for p in d["photos"])')" True "manage listing carries uploaded_at"
+chk "$(curl -s $B/api/share/$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["share_key"]') | j 'all(isinstance(p["uploaded_at"], float) for p in d["photos"])')" True "share listing carries uploaded_at"
 # 舊版 app 造成的分裂：同一場被拆成兩本，用工具併回來
 SZ=$(stat -f %z $TMP/zh8.jpg)
 curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Content-Range: bytes 0-$((SZ-1))/$SZ" \
@@ -847,7 +850,7 @@ BFX='(m.render_sweep(force=True), 0)[1]'; BF >/dev/null
 chk "$(ls $TMP/data/render/*/ | grep "_${FL}_" | grep -c '_app_o.jpg')" 1 "cleanup keeps it"
 dv '{"recipe":{"version":1,"source":"image","basic":{"exposure":0.1}}}' >/dev/null
 chk "$(curl -s $RR | j '(d["tag"][:1], d["state"])')" "('v', 'none')" "a new edit: the old finished photo no longer applies"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 8 "server API 8"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 9 "server API 9"
 EJ=$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')
 chk "${#EJ}" 16 "export makes a job"
 chk "$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')" "$EJ" "the same photos + edits = the same job"

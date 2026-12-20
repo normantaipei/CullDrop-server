@@ -102,7 +102,9 @@ UPLOAD_STALE_SEC = 6 * 3600   # 沒動靜的半成品上傳多久後清掉
 #       本來就會算一張全尺寸的，順手傳上來。有它就不用伺服器自己算的近似版：返圖頁下載到的和 app 裡看到的一樣，
 #       別台裝置要「編輯後的樣子」也直接抓這張（/media/{key}/render/{look}/o/{photo_id}?v=app，沒有就 404）。
 #       調色版的 "tag"、相簿清單的 "render_v" 這時是 "app"
-SERVER_API = 8
+#   9 = 相簿清單的每張照片多 "uploaded_at"（這張 JPG 進伺服器的時間，epoch 秒）：app 的相簿「依上傳日期」排序用。
+#       舊版 app 不看這一欄，照舊能用
+SERVER_API = 9
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 SLUG_RE = re.compile(r"^[\w.\-]{1,100}$")
@@ -641,7 +643,8 @@ def photo_json(r) -> dict:
             "aesthetic": r["aesthetic"], "tags": json.loads(r["tags"] or "[]"), "taken_at": r["taken_at"],
             "w": r["width"], "h": r["height"], "bytes": r["bytes"],
             "raw_name": r["raw_name"] if r["raw_sha"] else None, "raw_bytes": r["raw_bytes"] if r["raw_sha"] else None,
-            "camera": r["camera"], "creator": r["creator"], "source": r["source"], "status": "done"}
+            "camera": r["camera"], "creator": r["creator"], "source": r["source"], "status": "done",
+            "uploaded_at": r["uploaded_at"]}
 
 
 def camera_names(con) -> dict:
