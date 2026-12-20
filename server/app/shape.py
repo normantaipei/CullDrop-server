@@ -278,6 +278,7 @@ def render_frame(img: Image.Image, info: ShotInfo, opts: Options) -> Image.Image
     canvas = Image.new("RGB", L["canvas"], (18, 18, 18) if dark else (255, 255, 255))
     px, py, _, _ = L["photo"]
     canvas.paste(img, (px, py))
+    img.close()                       # 照片已經貼進去了，放掉原本那一份
     d = ImageDraw.Draw(canvas)
     ink = (245, 245, 245) if dark else (20, 20, 20)
     soft = (158, 158, 158) if dark else (133, 133, 133)
@@ -349,12 +350,14 @@ def shape(src: Path, opts: Options, info: Optional[ShotInfo] = None, max_edge: O
         if want and im.format == "JPEG":
             k = want / max(ow, oh)
             im.draft("RGB", (math.ceil(w * k), math.ceil(h * k)))    # JPEG 縮小解碼（1/2、1/4、1/8），只解需要的
-        img = ImageOps.exif_transpose(im).convert("RGB")
-    if want and max(img.size) > want * 1.05:
-        img.thumbnail((want, want), Image.LANCZOS)
-    x, y, cw, ch = crop_rect(img.width, img.height, opts.aspect)
-    if (cw, ch) != img.size:
-        img = img.crop((x, y, x + cw, y + ch))
+        # 記憶體：60MP 一份 RGB 就 180 MB，全程盡量只留一份（轉正、裁切做在原地或馬上放掉舊的）
+        img = im.convert("RGB") if im.mode != "RGB" else (im.load(), im)[1]
+        ImageOps.exif_transpose(img, in_place=True)
+        if want and max(img.size) > want * 1.05:
+            img.thumbnail((want, want), Image.LANCZOS)
+        x, y, cw, ch = crop_rect(img.width, img.height, opts.aspect)
+        if (cw, ch) != img.size:
+            img = img.crop((x, y, x + cw, y + ch))
     img = render_frame(img, info if info is not None else ShotInfo.read(src), opts)
     edge = max_edge or (FB_EDGE if opts.size == "fb" else None)
     if edge and max(img.size) > edge:
@@ -363,6 +366,7 @@ def shape(src: Path, opts: Options, info: Optional[ShotInfo] = None, max_edge: O
     exif[0x0112] = 1
     for tag in (0x0100, 0x0101):           # 舊的寬高不對了
         exif.pop(tag, None)
-    img.save(out, "JPEG", quality=JPEG_QUALITY if not max_edge else 85, optimize=not max_edge,
+    # optimize 要多一份緩衝，大圖不開
+    img.save(out, "JPEG", quality=JPEG_QUALITY if not max_edge else 85, optimize=max(img.size) <= FB_EDGE,
              exif=exif.tobytes() if not max_edge else b"")
     return out.getvalue()

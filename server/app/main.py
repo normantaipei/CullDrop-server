@@ -2411,7 +2411,8 @@ def export_zip(key: str, job: str):
 # ---------- 輸出設定（下載前選尺寸、比例、相機資訊邊框）----------
 # 和 app 的「輸出」同一套（shape.py）。成品放 render/shaped/，同一份來源＋設定只做一次，SHAPED_KEEP_HOURS 沒人拿就刪。
 
-SHAPE_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get("CULLDROP_SHAPE_WORKERS", "2"))))   # 每個 worker 同時做幾張（原尺寸 60MP 約 400 MB）
+SHAPE_WORKERS = max(1, int(os.environ.get("CULLDROP_SHAPE_WORKERS", "1")))   # 整台同時做幾張原尺寸的（60MP 約 600 MB；跨 worker 算）
+SHAPE_SLOTS = threading.BoundedSemaphore(2)    # FB 優化輸出、預覽（約 150 MB 以下）：每個 worker 同時兩張
 SHAPED_KEEP_HOURS = 72
 SHAPE_PREVIEW_EDGE = 1000
 
@@ -2425,6 +2426,33 @@ def _shape_opts(q: Optional[str]) -> Optional[shaping.Options]:
     return None if o.plain else o
 
 
+@contextmanager
+def _shape_slot(opts: shaping.Options, preview: bool = False):
+    """原尺寸的要搶整台共用的 slot 檔鎖（和調色版的渲染一樣跨 worker 算，2 GB 的 LXC 才不會被一起做的幾張撐爆）；
+    FB 優化輸出和預覽很小，每個 worker 限兩張就好"""
+    with SHAPE_SLOTS:
+        if preview or opts.size != "original":
+            yield
+            return
+        d = render_dir() / "shaped"
+        d.mkdir(parents=True, exist_ok=True)
+        while True:
+            for i in range(SHAPE_WORKERS):
+                f = open(d / f"slot{i}.lock", "w")
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    f.close()
+                    continue
+                try:
+                    yield
+                finally:
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                    f.close()
+                return
+            time.sleep(0.2)
+
+
 def shaped_file(album_id: int, photo_id: str, source: Path, src_tag: str, opts: shaping.Options) -> Path:
     """照設定做好的檔（已經有就直接用）。拍攝資訊一律讀原圖的 EXIF（調色版、修容版的可能不完整）"""
     out = render_dir() / "shaped" / photo_id[:2] / f"{photo_id}_{album_id}_{src_tag}_{opts.tag}.jpg"
@@ -2435,7 +2463,7 @@ def shaped_file(album_id: int, photo_id: str, source: Path, src_tag: str, opts: 
             pass
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
-    with SHAPE_SLOTS:
+    with _shape_slot(opts):
         if not out.exists():
             data = shaping.shape(source, opts, shaping.ShotInfo.read(original_path(photo_id)))
             tmp = _sib(out, f".{secrets.token_hex(4)}.tmp")
@@ -2503,7 +2531,7 @@ def shaped_media(key: str, photo_id: str, src: str = "edit", size: str = "origin
     no_store = {"Cache-Control": "no-store"}
     if preview:
         info = shaping.ShotInfo.read(original_path(photo_id))
-        with SHAPE_SLOTS:
+        with _shape_slot(opts, preview=True):
             data = shaping.shape(source, opts, info, max_edge=SHAPE_PREVIEW_EDGE)
         # 邊框上沒字可寫（截圖、EXIF 被清掉）：頁面要說一聲
         return Response(data, media_type="image/jpeg", headers={**no_store, "X-Culldrop-Shot-Info": "0" if info.empty else "1"})
