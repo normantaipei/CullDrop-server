@@ -1009,5 +1009,17 @@ chk "$(curl -s -H "$T" $B/api/manage/me | j 'sorted(k for k in d if k in ("api",
 chk "$(curl -s -H "$T" $B/api/manage/me | j 'sorted(d["storage"])')" "['free_gb', 'total_gb', 'used_gb']" "storage numbers"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "{\"shas\":[$($PY -c "print(','.join(['\"'+'a'*64+'\"']*501))")]}" $B/api/manage/backup-status)" 200 "backup-status over 500 → answered (the first 500)"
 
+echo "— 啟動：幾個 worker 同時在全新的資料目錄起來"
+# 以前兩邊同時把新資料庫切成 WAL，後到的丟 database is locked、死在啟動（systemd 和 Docker 都是 --workers 2）
+BAD=0
+for r in 1 2 3 4 5 6; do
+  PIDS=()
+  for i in 1 2 3; do (cd "$ROOT/server" && CULLDROP_DATA=$TMP/fresh$r CULLDROP_WEB=$ROOT/web $PY -c "import app.main" > $TMP/fresh$r.$i.log 2>&1) & PIDS+=($!); done
+  for p in $PIDS; do wait $p || BAD=$((BAD+1)); done
+done
+[ $BAD -eq 0 ] || grep -h "Error" $TMP/fresh*.log | sort | uniq -c
+chk $BAD 0 "workers starting together on an empty data dir all come up"
+chk "$($PY -c "import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute('PRAGMA journal_mode').fetchone()[0])" $TMP/fresh1/culldrop.db)" wal "a new database ends up in WAL mode"
+
 echo; echo "passed $pass, failed $fail"
 [ $fail -eq 0 ]

@@ -310,7 +310,6 @@ CREATE TABLE IF NOT EXISTS retouch_heads (     -- 每張照片現在用哪一筆
 def db():
     con = sqlite3.connect(DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA foreign_keys=ON")
     try:
         yield con
@@ -322,8 +321,18 @@ def db():
         con.close()
 
 
-with db() as _con:
-    _con.executescript(SCHEMA)
+def init_db():
+    """切成 WAL、建表。每個 worker 啟動時都會跑，所以要排隊：
+    兩條連線同時把新資料庫切成 WAL，後到的那條 SQLite 不會等（它手上已經有讀鎖，等下去會互卡），
+    直接丟 database is locked，那個 worker 就死在啟動。WAL 是寫進檔案裡的，切一次就好，之後的連線不用再設"""
+    with open(DATA_DIR / "tmp" / "db.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with db() as con:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.executescript(SCHEMA)
+
+
+init_db()
 
 
 def new_key() -> str:
