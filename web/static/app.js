@@ -149,10 +149,10 @@
     return { url: media(p, "o", original), name: saveName(p, original) };
   }
 
-  async function fetchFiles(photos, onProgress, original) {
+  async function fetchFiles(photos, onProgress, o = XP_DEFAULT, src = "edit") {
     const files = [];
     for (const p of photos) {
-      const f = await fileFor(p, original);
+      const f = await shapedFile(p, o, src);
       const r = await fetch(f.url);
       if (!r.ok) throw new Error(r.status);
       files.push(new File([await r.blob()], f.name, { type: "image/jpeg" }));
@@ -182,32 +182,181 @@
     return out;
   }
 
+  // ---------- 下載前的輸出設定 ----------
+  // 尺寸（原尺寸／FB 優化輸出：長邊 2048）、比例（從正中間裁）、相機資訊邊框。和 app 的「輸出」同一套，
+  // 伺服器照設定做（/shaped/<key>/<id>），預覽是同一個網址加 preview=1。設定記在這台瀏覽器。
+  const XP_KEY = "culldrop.export";
+  const XP_DEFAULT = Object.freeze({ size: "original", aspect: "original", frame: "none", lens: true, date: true });
+  let xpOpts = (() => { try { return { ...XP_DEFAULT, ...JSON.parse(localStorage.getItem(XP_KEY) || "{}") }; } catch { return { ...XP_DEFAULT }; } })();
+  const isPlain = (o) => o.size === "original" && o.aspect === "original" && o.frame === "none";
+  const shapeQuery = (o) => `size=${o.size}&aspect=${o.aspect}&frame=${o.frame}&lens=${o.lens ? 1 : 0}&date=${o.date ? 1 : 0}`;
+  const shapedUrl = (p, src, o, preview) => `/shaped/${key}/${p.id}?src=${src}&${shapeQuery(o)}${preview ? "&preview=1" : ""}`;
+  const isEdited = (p) => !!(p.retouch || p.develop);
+  /** 要下載的檔：設定沒動就是原本的那一個；有動就要伺服器照設定做的（調色版要先做好才能裁） */
+  async function shapedFile(p, o, src) {
+    if (isPlain(o)) return fileFor(p, src === "orig");
+    if (src !== "orig" && p.develop) await ensureRender(p);
+    return { url: shapedUrl(p, src, o), name: editName(p.name) };
+  }
+
+  // 輸出寬高（shape.py output_size 的 JS 版），只拿來顯示
+  const XP_ASPECTS = { original: 0, "4x5": 4 / 5, "1x1": 1, "2x3": 2 / 3, "9x16": 9 / 16 };
+  function outputSize(w, h, o) {
+    const r = XP_ASPECTS[o.aspect];
+    if (r) { const target = h >= w ? r : 1 / r; if (w / h > target) w = Math.round(h * target); else h = Math.round(w / target); }
+    const u = Math.min(w, h);
+    if (o.frame === "bar" || o.frame === "barDark") h += Math.round(u * 0.12);
+    else if (o.frame === "gallery") { const side = Math.round(u * 0.045); w += side * 2; h += side + Math.round(u * 0.17); }
+    if (o.size === "fb" && Math.max(w, h) > 2048) { const k = 2048 / Math.max(w, h); w = Math.round(w * k); h = Math.round(h * k); }
+    return [w, h];
+  }
+
+  const xp = document.getElementById("xp"), xpImg = document.getElementById("xp-img"), xpWait = document.getElementById("xp-wait");
+  const xpControls = document.getElementById("xp-controls"), xpGo = document.getElementById("xp-go");
+  let xpCtx = null, xpSeq = 0, xpTimer = null;
+  const xpInfoNote = document.createElement("p"); xpInfoNote.className = "xp-note";
+  xpInfoNote.textContent = t("這張照片沒有相機資訊（可能是截圖或被清掉了），邊框上不會有字。"); xpInfoNote.hidden = true;
+  /** ctx：{ title, goLabel, photos, src, go(o, src) } */
+  function openExport(ctx) {
+    xpCtx = { ...ctx, src: ctx.photos.some(isEdited) ? (ctx.src || "edit") : "orig" };
+    document.getElementById("xp-title").textContent = ctx.title;
+    xpGo.textContent = ctx.goLabel;
+    xpImg.removeAttribute("src");
+    xpControlsRender();
+    xpPreview(0);
+    xp.hidden = false;
+  }
+  function closeExport() { xp.hidden = true; xpCtx = null; xpSeq++; }
+  function xpRow(items, cur, pick) {
+    const row = document.createElement("div"); row.className = "xp-row";
+    for (const [value, label] of items) {
+      const b = document.createElement("button"); b.type = "button"; b.textContent = label;
+      if (value === cur) { b.className = "on"; b.setAttribute("aria-pressed", "true"); }
+      b.onclick = () => pick(value);
+      row.append(b);
+    }
+    return row;
+  }
+  function xpLabel(text, right) {
+    const d = document.createElement("div"); d.className = "xp-label"; d.textContent = text;
+    if (right) { const s = document.createElement("span"); s.textContent = right; d.append(s); }
+    return d;
+  }
+  function xpSet(patch) {
+    xpOpts = { ...xpOpts, ...patch };
+    try { localStorage.setItem(XP_KEY, JSON.stringify(xpOpts)); } catch {}
+    xpControlsRender(); xpPreview(250);
+  }
+  function xpControlsRender() {
+    const c = xpCtx, o = xpOpts, nodes = [];
+    if (c.photos.some(isEdited)) {
+      nodes.push(xpLabel(t("用哪一種")));
+      nodes.push(xpRow([["edit", t("編輯後")], ["orig", t("原圖")]], c.src, (v) => { c.src = v; xpControlsRender(); xpPreview(0); }));
+    }
+    // 只有一張、而且知道全尺寸多大（原圖，或沒有裁過的編輯）才寫輸出寬高
+    const p = c.photos[0];
+    let out = "";
+    if (c.photos.length === 1 && p.w && p.h && (c.src === "orig" || !hasLook(p) || Math.abs(ratio(p) - p.w / p.h) < 0.01)) {
+      const [w, h] = outputSize(p.w, p.h, o); out = t("輸出 {w}×{h}", { w, h });
+    }
+    nodes.push(xpLabel(t("尺寸"), out));
+    nodes.push(xpRow([["original", t("原尺寸")], ["fb", t("FB 優化輸出")]], o.size, (v) => xpSet({ size: v })));
+    nodes.push(xpLabel(t("比例")));
+    nodes.push(xpRow([["original", t("原比例")], ["4x5", "4:5"], ["1x1", "1:1"], ["2x3", "2:3"], ["9x16", "9:16"]], o.aspect, (v) => xpSet({ aspect: v })));
+    nodes.push(xpLabel(t("邊框")));
+    nodes.push(xpRow([["none", t("不加")], ["bar", t("白色資訊列")], ["barDark", t("黑色資訊列")], ["gallery", t("白框")]], o.frame, (v) => xpSet({ frame: v })));
+    if (o.frame !== "none") {
+      const tg = document.createElement("div"); tg.className = "xp-toggles";
+      for (const [k, label] of [["lens", t("鏡頭")], ["date", t("日期")]]) {
+        const l = document.createElement("label"); const i = document.createElement("input"); i.type = "checkbox"; i.checked = !!o[k];
+        i.onchange = () => xpSet({ [k]: i.checked });
+        l.append(i, document.createTextNode(label)); tg.append(l);
+      }
+      nodes.push(tg);
+    }
+    const notes = [];
+    if (o.size === "fb") notes.push(t("FB 優化輸出：整張（含邊框）長邊 2048，上傳 Facebook 不會再被縮小。"));
+    if (c.photos.length > 1) notes.push(t("共 {n} 張，每張都套同一組設定；比例從每張的正中間裁。", { n: c.photos.length }));
+    if (c.photos.length > 1 && c.src === "edit" && c.photos.some(isEdited) && !c.photos.every(isEdited)) notes.push(t("「編輯後」：沒編輯過的照片用原圖。"));
+    for (const n of notes) { const pEl = document.createElement("p"); pEl.className = "xp-note"; pEl.textContent = n; nodes.push(pEl); }
+    xpInfoNote.hidden = true;
+    nodes.push(xpInfoNote);
+    xpControls.replaceChildren(...nodes);
+  }
+  /** 預覽用第一張；調色版要先做好（伺服器同時只算一張，可能要等一下） */
+  function xpPreview(delay) {
+    clearTimeout(xpTimer);
+    const seq = ++xpSeq;
+    xpTimer = setTimeout(async () => {
+      const c = xpCtx; if (!c) return;
+      const p = c.photos[0], o = { ...xpOpts }, alive = () => seq === xpSeq;
+      xpWait.hidden = false; xpWait.textContent = t("預覽產生中…");
+      try {
+        if (c.src === "edit" && p.develop && !hasLook(p)) {
+          xpWait.textContent = t("調色中…");
+          await ensureRender(p, null, alive);
+          if (!alive()) return;
+        }
+        const r = await fetch(shapedUrl(p, c.src, o, true));
+        if (!r.ok) throw new Error(r.status);
+        const blob = await r.blob();
+        if (!alive()) return;
+        if (xpImg.src.startsWith("blob:")) URL.revokeObjectURL(xpImg.src);
+        xpImg.src = URL.createObjectURL(blob);
+        xpWait.hidden = true;
+        // 邊框上沒字可寫：說一聲（只看第一張）
+        const noInfo = o.frame !== "none" && r.headers.get("X-Culldrop-Shot-Info") === "0";
+        xpInfoNote.hidden = !noInfo;
+      } catch { if (alive()) xpWait.textContent = t("預覽產生不出來"); }
+    }, delay);
+  }
+  document.getElementById("xp-cancel").onclick = closeExport;
+  xp.onclick = (e) => { if (e.target === xp) closeExport(); };
+  xpGo.onclick = () => { const c = xpCtx, o = { ...xpOpts }; if (!c) return; closeExport(); c.go(o, c.src); };
+
   // 燈箱
   const lb = document.getElementById("lightbox"), lbImg = document.getElementById("lb-img");
   const lbDl = document.getElementById("lb-dl");
   const lbOrig = document.getElementById("lb-orig"), lbRetouch = document.getElementById("lb-retouch");
   const lbNote = document.getElementById("lb-note");
   let cur = -1, lbFiles = null, lbBusy = false, lbOriginal = false;
+  // 下載鈕：先開輸出設定（尺寸、比例、邊框），確定了才下載／存到照片
   lbDl.addEventListener("click", async (e) => {
-    if (lbDl.getAttribute("aria-disabled") === "true") { e.preventDefault(); return; }   // 調色版還在做
-    if (!canSaveToPhotos) return;
     e.preventDefault();
-    if (lbBusy) return;
+    if (lbDl.getAttribute("aria-disabled") === "true" || lbBusy) return;   // 調色版還在做、或正在下載
     const photo = visible[cur];
+    if (lbFiles) {                // 上次下載好了、瀏覽器要使用者再按一次才能開分享面板
+      try {
+        const r = await shareFiles(lbFiles);
+        if (r === "needTap") return;
+        lbFiles = null; lbDl.textContent = dlLabel(visible[cur]);
+      } catch { lbFiles = null; lbDl.textContent = t("下載失敗，再試一次"); }
+      return;
+    }
+    openExport({ title: canSaveToPhotos ? t("存到照片") : t("下載"), goLabel: canSaveToPhotos ? t("存到照片") : t("下載"),
+                 photos: [photo], src: lbOriginal ? "orig" : "edit", go: (o, src) => downloadOne(photo, o, src) });
+  });
+  async function downloadOne(photo, o, src) {
+    lbBusy = true; lbDl.textContent = t("下載中…");
     try {
-      if (!lbFiles) {
-        lbBusy = true; lbDl.textContent = t("下載中…");
-        lbFiles = await fetchFiles([photo], null, lbOriginal);
+      if (canSaveToPhotos) {
+        lbFiles = await fetchFiles([photo], null, o, src);
         lbBusy = false;
         if (visible[cur] !== photo) { lbFiles = null; return; }   // 下載時翻到別張了
+        const r = await shareFiles(lbFiles);
+        if (r === "needTap") { lbDl.textContent = t("點一下存到照片"); return; }
+        lbFiles = null;
+      } else {
+        const f = await shapedFile(photo, o, src);
+        const a = document.createElement("a"); a.href = f.url; a.setAttribute("download", f.name);
+        document.body.append(a); a.click(); a.remove();
+        lbBusy = false;
       }
-      const r = await shareFiles(lbFiles);
-      if (r === "needTap") { lbDl.textContent = t("點一下存到照片"); return; }
-      lbFiles = null; lbDl.textContent = dlLabel(visible[cur]);
+      if (visible[cur] === photo) lbDl.textContent = dlLabel(photo);
     } catch {
       lbBusy = false; lbFiles = null; lbDl.textContent = t("下載失敗，再試一次");
     }
-  });
+  }
   const showsEdit = (p) => p.develop && !lbOriginal && renders.get(p.id)?.state === "done";
   const dlLabel = (p) => canSaveToPhotos ? t("存到照片") : showsEdit(p) ? t("下載調色版") : t("下載 JPG");
   function setNote(text, warn) { lbNote.textContent = text || ""; lbNote.hidden = !text; lbNote.classList.toggle("warn", !!warn); }
@@ -279,6 +428,7 @@
   document.getElementById("lb-next").onclick = () => openLightbox((cur + 1) % visible.length);
   lb.onclick = (e) => { if (e.target === lb) lb.hidden = true; };
   document.addEventListener("keydown", (e) => {
+    if (!xp.hidden) { if (e.key === "Escape") closeExport(); return; }
     if (lb.hidden) return;
     if (e.key === "Escape") lb.hidden = true;
     if (e.key === "ArrowLeft") document.getElementById("lb-prev").click();
@@ -307,12 +457,19 @@
       const b = document.createElement("button");
       b.id = "dl-photos";
       b.innerHTML = `${t("存到照片")}<span>${t("{n} 張 JPG", { n: album.photos.length })}</span>`;
-      b.onclick = () => { closeMenu(); startJob(); };
+      b.onclick = () => {
+        closeMenu();
+        const photos = album.photos.filter(p => !cameraFilter || p.camera === cameraFilter);
+        if (photos.length) openExport({ title: t("存到照片"), goLabel: t("開始"), photos, go: (o, src) => startJob(o, src) });
+      };
       dlMenu.append(b);
     }
     // 全部 JPG 走 /export：伺服器先把調色版做好再打包（舊的 /zip 不會臨時算圖）
     const jpgAll = item(t("全部 JPG"), "jpg", album.photos.length + fixed.length, jpgBytes);
-    jpgAll.onclick = (e) => { e.preventDefault(); closeMenu(); startExport(); };
+    jpgAll.onclick = (e) => {
+      e.preventDefault(); closeMenu();
+      openExport({ title: t("全部 JPG"), goLabel: t("打包"), photos: album.photos, go: (o, src) => startExport(o, src) });
+    };
     dlMenu.append(jpgAll);
     if (raws.length) {
       dlMenu.append(item(t("全部 RAW"), "raw", raws.length, rawBytes));
@@ -337,12 +494,13 @@
     notice.append(...nodes, close); notice.hidden = false;
   }
   // 打包：POST /export 拿 job，輪詢到 done（伺服器同時只算一張調色版），再下載 zip
-  async function startExport() {
+  async function startExport(o = XP_DEFAULT, src = "edit") {
     if (job || exp) return;
     const mine = exp = {};
     notice.hidden = true; dlCancel.hidden = false; dlAll.textContent = t("準備打包…");
     try {
-      let r = await fetch(`${api}/export?min_stars=0`, { method: "POST" });
+      // 有選輸出設定：每張只放一個檔（編輯後或原圖），照設定裁、加框、縮
+      let r = await fetch(`${api}/export?min_stars=0${isPlain(o) ? "" : `&src=${src}&${shapeQuery(o)}`}`, { method: "POST" });
       if (!r.ok) throw new Error(r.status);
       let s = await r.json();
       while (s.state !== "done") {
@@ -373,16 +531,16 @@
     j.files = null;
     dlAll.textContent = t("下載第 {i}/{n} 批 {k}/{m}…", { i: j.i + 1, n: j.list.length, k: 0, m: list.length });
     try {
-      const files = await fetchFiles(list, (k) => { if (job === mine) dlAll.textContent = t("下載第 {i}/{n} 批 {k}/{m}…", { i: j.i + 1, n: j.list.length, k, m: list.length }); });
+      const files = await fetchFiles(list, (k) => { if (job === mine) dlAll.textContent = t("下載第 {i}/{n} 批 {k}/{m}…", { i: j.i + 1, n: j.list.length, k, m: list.length }); }, j.o, j.src);
       if (job !== mine) return;
       j.files = files;
       dlAll.textContent = t("存第 {i}/{n} 批（{m} 張）", { i: j.i + 1, n: j.list.length, m: list.length });
     } catch { if (job === mine) endJob(t("下載失敗，再試一次")); }
   }
-  function startJob() {
+  function startJob(o = XP_DEFAULT, src = "edit") {
     const photos = album.photos.filter(p => !cameraFilter || p.camera === cameraFilter);
     if (!photos.length) return;
-    job = { list: batches(photos), i: 0, files: null, total: photos.length };
+    job = { list: batches(photos), i: 0, files: null, total: photos.length, o, src };
     dlCancel.hidden = false;
     prepareBatch(job);
   }

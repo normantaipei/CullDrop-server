@@ -847,6 +847,30 @@ chk "$(curl -s $B/api/share/$RK/export/$EJ | j '(d["total"], d["edited"], d["fai
 curl -s -o $TMP/export.zip $B/api/share/$RK/export/$EJ/zip
 chk "$($PY -c "import zipfile; print(sorted(n.split('_')[-1] for n in zipfile.ZipFile('$TMP/export.zip').namelist()))")" "['RT01.JPG', 'edit.jpg']" "zip has the original and the edited version"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$RK/export/0000000000000000)" 404 "unknown export job → 404"
+echo "— 下載前的輸出設定（shape）"
+SH="$B/shaped/$RK/$RP"
+dims() { $PY -c "import sys,io; from PIL import Image; im = Image.open(io.BytesIO(sys.stdin.buffer.read())); print(im.size)"; }
+# 編輯後的要等調色版做好（上面的打包已經做好了）
+curl -s -o /dev/null -X POST $RR; waitdone $RR 'd["state"]' >/dev/null
+chk "$(curl -s "$SH?src=orig" | dims)" "(1200, 800)" "nothing chosen: the original as it is"
+chk "$(curl -s -D - -o /dev/null "$SH?src=orig" | grep -ci 'RT01.JPG')" 1 "…under its own name"
+chk "$(curl -s "$SH?src=orig&aspect=4x5" | dims)" "(1000, 800)" "4:5 on a landscape photo is 5:4 (from the middle)"
+chk "$(curl -s "$SH?src=orig&aspect=1x1" | dims)" "(800, 800)" "1:1 crops from the middle"
+chk "$(curl -s "$SH?src=orig&frame=bar" | dims)" "(1200, 896)" "white info bar adds 12% of the short side"
+chk "$(curl -s "$SH?src=orig&frame=gallery" | dims)" "(1272, 972)" "gallery border: 4.5% sides, 17% bottom"
+chk "$(curl -s -D - -o /dev/null "$SH?src=edit&frame=bar" | grep -ci '_edit.jpg')" 1 "shaped downloads are named <name>_edit.jpg"
+chk "$(curl -s "$SH?src=orig&size=fb&frame=bar&preview=1" | dims)" "(1000, 747)" "preview: long edge 1000"
+chk "$(curl -s -o /dev/null -w '%{http_code}' "$SH?src=orig&size=bogus&aspect=7x9")" 200 "unknown values fall back to defaults"
+chk "$(curl -s -o /dev/null -w '%{http_code}' "$B/shaped/zzzzzzzzzzzz/$RP?src=orig&frame=bar")" 404 "shaped: a wrong link gets nothing"
+SEJ=$(curl -s -X POST "$B/api/share/$RK/export?src=edit&size=fb&aspect=1x1&frame=bar" | j 'd["job"]')
+chk "$([ "$SEJ" != "$EJ" ] && echo diff)" diff "export with settings is a different job"
+chk "$(waitdone $B/api/share/$RK/export/$SEJ 'd["state"]')" done "…and finishes"
+curl -s -o $TMP/shaped.zip $B/api/share/$RK/export/$SEJ/zip
+chk "$($PY -c "
+import zipfile, io; from PIL import Image
+z = zipfile.ZipFile('$TMP/shaped.zip'); n = z.namelist()
+print(n, Image.open(io.BytesIO(z.read(n[0]))).size)")" "['RT01_edit.jpg'] (800, 896)" "zip with settings: one shaped file per photo"
+chk "$(ls $TMP/data/render/shaped/*/ | grep -c "${RP}_.*_fb-1x1-bar-11.jpg")" 1 "shaped files are kept for reuse"
 # 刪照片：紀錄和輸出的檔一起清
 C5=$(rt "{\"parent\":null,\"author\":\"阿明\",\"faces\":{\"faceaaaa\":$FA}}" | j 'd["head"]')
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/media/$RK/retouch/$C5/s/$RP)" 200 "render again after restoring"

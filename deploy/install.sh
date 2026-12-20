@@ -34,7 +34,7 @@ main() {
   [ ! -d /etc/pve ] || die "這是 Proxmox 主機，不要裝在這裡；改跑 deploy/install-lxc.sh 開一台 LXC" "This is a Proxmox host. Don't install here; run deploy/install-lxc.sh to create an LXC." "ここは Proxmox ホストです。ここにはインストールせず、deploy/install-lxc.sh で LXC を作成してください。"
 
   apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git python3 python3-venv openssl curl libimage-exiftool-perl
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git python3 python3-venv openssl curl libimage-exiftool-perl fonts-dejavu-core
 
   id culldrop >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin culldrop
   # 不用 pull：換過來源時歷史不相關，pull 會失敗。.venv 沒進版控，不受影響

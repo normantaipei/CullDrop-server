@@ -44,6 +44,21 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 舊的 `GET /api/share/{key}/zip` 不變；有已做好的調色版會一起放 `_edit.jpg`，但不會臨時算圖。
 
+打包也可以帶輸出設定（見下一節）：`POST /api/share/{key}/export?min_stars=0&src=edit&size=fb&aspect=4x5&frame=bar`。
+有設定時 zip 裡每張只放一個 `<原檔名>_edit.jpg`（`src=edit`：調色版 → 修容版 → 原圖；`src=orig`：原圖），照設定裁、加框、縮。設定不同就是不同的 `job`。
+
+## 下載前的輸出設定（裁切比例、相機資訊邊框、FB 優化輸出）
+
+返圖頁按下載、「存到照片」、「全部 JPG」都先開設定面板，和 app 的「輸出」同一套規則（`server/app/shape.py`，對照 app 的 `ShareSize.swift`、`PhotoFrame.swift`）：裁比例 → 加邊框 → 縮尺寸。
+
+`GET|HEAD /shaped/{key}/{photo_id}?src=edit|orig&size=original|fb&aspect=original|4x5|1x1|2x3|9x16&frame=none|bar|barDark|gallery&lens=1&date=1`
+- 照設定做好的 JPG（q95，帶原圖的 EXIF、方向改成 1），檔名 `<原檔名>_edit.jpg`。設定什麼都沒動就直接給那張原檔（原本的檔名）。不認得的值當預設。
+- `size=fb`：整張（含邊框）長邊 2048（2026-12 實測 FB 網頁版長邊超過 2048 會被縮回 2048、2048 以下只重壓）。只用 JPEG 縮小解碼解到夠用的大小（多留 25%），61MP 約 0.3 秒、峰值約 260 MB。
+- `aspect`：照片直的用直的比例、橫的用橫的，從正中間裁。`frame`：白色／黑色資訊列（短邊 12%）、白框（四邊 4.5%、底 17%），字是原圖 EXIF 的機型、焦距、光圈、快門、ISO、鏡頭、日期。字型用 DejaVu（`fonts-dejavu-core`，安裝腳本和 Docker 會裝）；找不到就用 Pillow 內建的。
+- `src=edit` 而調色版還沒做好 → 409「調色版還沒做好」（頁面先走 `/render` 等它做好）。
+- `preview=1`：設定面板的預覽（長邊 1000、不留快取），`X-Culldrop-Shot-Info: 0` 表示原圖沒有相機資訊、邊框上不會有字。
+- 成品放 `render/shaped/`，同一份來源＋設定只做一次，72 小時沒人拿就刪。每個 uvicorn worker 同時最多做 `CULLDROP_SHAPE_WORKERS`（預設 2）張。
+
 ## app 傳上來的全尺寸成品（SERVER_API 8）
 
 伺服器算的調色版是近似（相機 JPG 當底、清晰度這類不做）。app 存到「照片」時本來就會用 RAW 算一張全尺寸的，順手傳上來，
@@ -75,6 +90,7 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 | `CULLDROP_RENDER_WORKERS` | 1 | 同時算幾張（跨 uvicorn worker 共用）。60MP 一張約 11 秒、峰值約 1 GB |
 | `CULLDROP_RENDER_BACKFILL` | 60 | 背景補算多久巡一次（秒）；0 = 關掉，有人要才算 |
 | `CULLDROP_RENDER_CACHE_GB` | 0 | 調色版總量上限；0 = 不限（預設）。設了才會在超過時刪到 90%：先刪用不到的，再從最久沒用的刪 |
+| `CULLDROP_SHAPE_WORKERS` | 2 | 下載前的輸出設定：每個 uvicorn worker 同時做幾張（原尺寸 60MP 一張約 400 MB；FB 優化輸出約 260 MB） |
 | `CULLDROP_RENDER_CACHE_DAYS` | 30 | 已經用不到的調色版（編輯改過、管線改版、補上校正之前的那一份）超過這麼久沒人拿就刪 |
 
 調色版是成品、不是隨時可以丟的快取：**現在這份編輯的調色版一直留著**，不會因為太久沒人看或總量太大被刪（除非自己設了上限）。

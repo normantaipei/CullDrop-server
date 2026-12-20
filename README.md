@@ -80,6 +80,10 @@ The original file is never changed. The gallery shows the retouched version, and
 
 Faces are found in the visitor's browser with MediaPipe, so photos are not sent to a third party. Retouch in the Culldrop app uses the same models and the same code, loaded from this server inside the app, so the app and the gallery find the same positions and can continue each other's edits. The server downloads the model files (about 19 MB) from jsDelivr and Google the first time someone opens Retouch, and checks them against fixed SHA-256 values. Two more models are fetched only when first needed: one that finds exposed skin for the body skin sliders (16 MB), and a pose model (9 MB) for the neck slider and the Body group. Body adjustments follow the skeleton: they pull both sides of an arm, leg or the torso toward the bone without changing its length, and leg length raises the waistline. The neck itself is taken from the visible skin under the face; the pose only tells which way it runs, from head to shoulders, and stands in when the neck is covered. The server needs internet access for that one download.
 
+## Download settings
+
+When a client downloads from the gallery (one photo, Save to Photos, or All JPG), a panel lets them pick the size (full size or **FB optimized**: 2048 px on the long edge, so Facebook doesn't shrink it again), an aspect ratio (4:5, 1:1, 2:3, 9:16, cropped from the center) and a camera-info frame, with a preview. It's the same as Export in the Culldrop app. With nothing chosen, the original file is downloaded as before. The frame text uses the DejaVu font, which the install script and the Docker image install.
+
 ## Language
 
 The gallery follows the visitor's browser language (English, 繁體中文, 日本語), and `?lang=ja` forces one. Installer messages follow `CULLDROP_LANG` or your system language, and the installer saves it as the server default for link previews.

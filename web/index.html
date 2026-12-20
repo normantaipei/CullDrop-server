@@ -45,6 +45,17 @@
     <span class="lb-links"><button id="lb-retouch" hidden data-i18n="修容">修容</button><a id="lb-orig" href="#" hidden></a><a id="lb-dl" href="#" download data-i18n="下載 JPG">下載 JPG</a><a id="lb-raw" href="#" download hidden data-i18n="下載 RAW">下載 RAW</a></span>
   </div>
 </div>
+<div class="xp" id="xp" hidden>
+  <div class="xp-card" role="dialog" aria-modal="true" aria-labelledby="xp-title">
+    <div class="xp-head">
+      <button class="xp-cancel" id="xp-cancel" data-i18n="取消">取消</button>
+      <b id="xp-title"></b>
+      <button class="btn" id="xp-go"></button>
+    </div>
+    <div class="xp-preview"><img id="xp-img" alt=""><span class="xp-wait" id="xp-wait" hidden></span></div>
+    <div class="xp-controls" id="xp-controls"></div>
+  </div>
+</div>
 <script src="/static/i18n.js?v={{V}}"></script>
 <script src="/static/retouch.js?v={{V}}"></script>
 <script src="/static/app.js?v={{V}}"></script>

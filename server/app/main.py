@@ -59,6 +59,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import develop as dev_render
 from . import i18n, retouch
+from . import shape as shaping
 
 # ---------- 設定 ----------
 
@@ -2267,6 +2268,7 @@ def render_sweep(force: bool = False):
             for k in RENDER_KINDS:
                 _unlink(_sib(base, f"_{k}.jpg"))
             total -= size
+    shaped_sweep()
     for j in (root / "jobs").glob("*.json") if (root / "jobs").is_dir() else ():
         try:
             if now - j.stat().st_mtime > EXPORT_KEEP_HOURS * 3600:
@@ -2328,8 +2330,12 @@ def _export_load(con, key: str, job: str):
 
 
 @app.post("/api/share/{key}/export")
-def export_start(key: str, min_stars: int = 0):
-    """開打包工作（JPG：原圖＋調色版 _edit.jpg／只有修容的 _retouch.jpg）。同樣的照片和版本拿到同一個 job。"""
+def export_start(key: str, min_stars: int = 0, src: str = "edit", size: str = "original", aspect: str = "original",
+                 frame: str = "none", lens: str = "1", date: str = "1"):
+    """開打包工作（JPG：原圖＋調色版 _edit.jpg／只有修容的 _retouch.jpg）。同樣的照片和版本拿到同一個 job。
+    有給輸出設定（size／aspect／frame，見 shape.py）：每張只放一個檔，照設定裁、加框、縮（src=edit 用編輯後的、orig 用原圖）"""
+    opts = shaping.Options.parse(size, aspect, frame, lens, date)
+    orig_only = src == "orig" and not opts.plain
     with db() as con:
         a, visible, _ = share_view(con, key)
         rows = con.execute(f"SELECT * FROM photos WHERE album_id=? {ORDER}", (a["id"],)).fetchall()
@@ -2341,14 +2347,17 @@ def export_start(key: str, min_stars: int = 0):
     entries = []
     for r in rows:
         e = {"id": r["photo_id"], "filename": r["filename"]}
-        if r["photo_id"] in infos:
+        if orig_only:
+            pass
+        elif r["photo_id"] in infos:
             e.update(infos[r["photo_id"]])
         elif r["photo_id"] in rheads:
             e["retouch"], e["retouch_state"] = rheads[r["photo_id"]]
         entries.append(e)
-    sig = json.dumps([a["id"], min_stars, [(e["id"], e.get("look"), e.get("retouch")) for e in entries]])
+    shape_q = None if opts.plain else opts.query() + f"&src={'orig' if orig_only else 'edit'}"
+    sig = json.dumps([a["id"], min_stars, [(e["id"], e.get("look"), e.get("retouch")) for e in entries], shape_q])
     job = hashlib.sha256(sig.encode()).hexdigest()[:16]
-    data = {"album": a["id"], "min_stars": min_stars, "entries": entries, "created": time.time()}
+    data = {"album": a["id"], "min_stars": min_stars, "entries": entries, "created": time.time(), "shape": shape_q}
     p = export_path(job)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = _sib(p, ".tmp")
@@ -2377,7 +2386,18 @@ def export_zip(key: str, job: str):
     def add(name, path):
         items.append((name if name not in seen else f"{e['id'][:8]}_{name}", path))
         seen.add(name)
+    opts = _shape_opts(data.get("shape"))
     for e in data["entries"]:
+        if opts:
+            # 有輸出設定：每張一個檔（編輯後的做好了就用它，做不出來用原圖），打包到這張時才裁、加框、縮
+            if e.get("look") and render_path(a["id"], e["id"], e["look"], "o").exists():
+                source, tag = render_path(a["id"], e["id"], e["look"], "o"), "r" + e["look"]
+            elif e.get("retouch") and retouch_path(a["id"], e["id"], e["retouch"], "o").exists():
+                source, tag = retouch_path(a["id"], e["id"], e["retouch"], "o"), "t" + e["retouch"]
+            else:
+                source, tag = original_path(e["id"]), "o"
+            add(edit_name(e["filename"]), lambda a=a["id"], p=e["id"], s=source, t=tag: shaped_file(a, p, s, t, opts))
+            continue
         add(e["filename"], original_path(e["id"]))
         if e.get("look"):
             add(edit_name(e["filename"]), render_path(a["id"], e["id"], e["look"], "o"))       # 失敗的不存在，_zip_stream 會略過
@@ -2386,6 +2406,111 @@ def export_zip(key: str, job: str):
     zipname = title + (f"_{data['min_stars']}star" if data["min_stars"] else "") + ".zip"
     return StreamingResponse(_zip_stream(items), media_type="application/zip",
                              headers={"Content-Disposition": f"attachment; filename*=UTF-8''{_quote(zipname)}"})
+
+
+# ---------- 輸出設定（下載前選尺寸、比例、相機資訊邊框）----------
+# 和 app 的「輸出」同一套（shape.py）。成品放 render/shaped/，同一份來源＋設定只做一次，SHAPED_KEEP_HOURS 沒人拿就刪。
+
+SHAPE_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get("CULLDROP_SHAPE_WORKERS", "2"))))   # 每個 worker 同時做幾張（原尺寸 60MP 約 400 MB）
+SHAPED_KEEP_HOURS = 72
+SHAPE_PREVIEW_EDGE = 1000
+
+
+def _shape_opts(q: Optional[str]) -> Optional[shaping.Options]:
+    if not q:
+        return None
+    from urllib.parse import parse_qs
+    d = {k: v[0] for k, v in parse_qs(q).items()}
+    o = shaping.Options.parse(d.get("size", "original"), d.get("aspect", "original"), d.get("frame", "none"), d.get("lens", "1"), d.get("date", "1"))
+    return None if o.plain else o
+
+
+def shaped_file(album_id: int, photo_id: str, source: Path, src_tag: str, opts: shaping.Options) -> Path:
+    """照設定做好的檔（已經有就直接用）。拍攝資訊一律讀原圖的 EXIF（調色版、修容版的可能不完整）"""
+    out = render_dir() / "shaped" / photo_id[:2] / f"{photo_id}_{album_id}_{src_tag}_{opts.tag}.jpg"
+    if out.exists():
+        try:
+            os.utime(out)
+        except OSError:
+            pass
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with SHAPE_SLOTS:
+        if not out.exists():
+            data = shaping.shape(source, opts, shaping.ShotInfo.read(original_path(photo_id)))
+            tmp = _sib(out, f".{secrets.token_hex(4)}.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, out)
+    return out
+
+
+def shaped_sweep():
+    root = render_dir() / "shaped"
+    if not root.is_dir():
+        return
+    now = time.time()
+    for f in root.glob("*/*.jpg"):
+        try:
+            if now - f.stat().st_mtime > SHAPED_KEEP_HOURS * 3600:
+                _unlink(f)
+        except OSError:
+            pass
+
+
+def shape_source(con, album_id: int, photo_id: str, src: str, kind: str = "o"):
+    """要拿來輸出的那一張：(檔案, 版本代號, 是不是編輯後的)。src=edit：調色版（做好的）→ 修容版 → 原圖；orig：原圖。
+    kind=p 給預覽用的小圖。調色版還沒做好回 409（頁面要先等 /render 做好）"""
+    if src != "orig":
+        info = render_infos(con, album_id).get(photo_id)
+        if info:
+            if kind == "p":
+                look = look_path(album_id, photo_id, info["look"], "p")       # app 算的預覽：顏色一定對
+                if look.exists():
+                    return look, "l" + info["look"], True
+            st, _ = render_state(album_id, photo_id, info["look"])
+            if st == "done":
+                return render_path(album_id, photo_id, info["look"], kind), "r" + info["look"], True
+            if st != "failed":
+                raise HTTPException(409, "調色版還沒做好")
+        rheads = retouch_active(con, album_id, with_state=True)
+        if photo_id in rheads:
+            commit, state = rheads[photo_id]
+            return retouch_files(album_id, photo_id, commit, state)[kind], "t" + commit, True
+    if kind == "p":
+        p = derived_path(photo_id, "p")
+        if not p.exists():
+            make_derivatives(original_path(photo_id), photo_id)
+        return p, "op", False
+    return original_path(photo_id), "o", False
+
+
+@app.api_route("/shaped/{key}/{photo_id}", methods=["GET", "HEAD"])
+def shaped_media(key: str, photo_id: str, src: str = "edit", size: str = "original", aspect: str = "original",
+                 frame: str = "none", lens: str = "1", date: str = "1", preview: int = 0):
+    """下載用：照輸出設定做好的 JPG（檔名 <原檔名>_edit.jpg）。設定什麼都沒動就直接給那張原檔。
+    preview=1：設定畫面的預覽（小圖、不留快取）"""
+    if not SHA_RE.match(photo_id):
+        raise HTTPException(404)
+    opts = shaping.Options.parse(size, aspect, frame, lens, date)
+    with db() as con:
+        a, visible, _ = share_view(con, key)
+        r = con.execute("SELECT filename FROM photos WHERE album_id=? AND photo_id=?", (a["id"], photo_id)).fetchone()
+        if not r or (visible is not None and photo_id not in visible):
+            raise HTTPException(404)
+        source, tag, edited = shape_source(con, a["id"], photo_id, src, "p" if preview else "o")
+    if not source.exists():
+        raise HTTPException(404)
+    no_store = {"Cache-Control": "no-store"}
+    if preview:
+        info = shaping.ShotInfo.read(original_path(photo_id))
+        with SHAPE_SLOTS:
+            data = shaping.shape(source, opts, info, max_edge=SHAPE_PREVIEW_EDGE)
+        # 邊框上沒字可寫（截圖、EXIF 被清掉）：頁面要說一聲
+        return Response(data, media_type="image/jpeg", headers={**no_store, "X-Culldrop-Shot-Info": "0" if info.empty else "1"})
+    name = edit_name(r["filename"]) if edited or not opts.plain else r["filename"]
+    if not opts.plain:
+        source = shaped_file(a["id"], photo_id, source, tag, opts)
+    return FileResponse(source, media_type="image/jpeg", headers=no_store, filename=name)
 
 
 # ---------- 修容（捏臉）----------
