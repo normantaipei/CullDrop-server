@@ -733,6 +733,8 @@ chk "$(curl -s -o /dev/null -w '%{http_code}' -X POST $RR)" 404 "asking to rende
 chk "$(curl -s -X POST -H 'Accept-Language: en' $RR | j 'd["detail"]')" "This photo has no color edits" "…with a translated message"
 dv '{"recipe":{"version":1,"source":"raw","basic":{"exposure":0.3,"temperature":5000,"tint":8,"clarity":20,"sharpen":30}}}' >/dev/null
 chk "$(curl -s $RR | j '(d["source"], d["skipped"], d["state"])')" "('raw', ['clarity', 'sharpen', 'temperature', 'tint'], 'none')" "RAW recipe: white balance, clarity and sharpen are listed as skipped"
+dv '{"recipe":{"version":1,"source":"image","basic":{"exposure":0.2,"denoise":60}}}' >/dev/null
+chk "$(curl -s $RR | j '(d["source"], d["skipped"])')" "('image', ['denoise'])" "the app's AI denoise is listed as skipped (the model only runs on the phone)"
 dv '{"recipe":{"version":1,"source":"image","basic":{"exposure":0.4,"highlights":-30},"curve":{"rgb":[0,0,0.5,0.55,1,1]}}}' >/dev/null
 RL=$(curl -s $RR | j 'd["look"]')
 chk "$(curl -s $RR | j '(d["skipped"], d["state"])')" "([], 'none')" "JPG recipe the web can do fully: nothing skipped, not rendered yet"

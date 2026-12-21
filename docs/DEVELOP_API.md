@@ -18,7 +18,7 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 - 有修容的照片，調色版是做在修容後的圖上（和 app 一樣）；`look` 和相簿 JSON 裡的 `look` 是同一個值，配方或修容改了就換。
 - 相簿 JSON（`GET /api/share/{key}`）裡調色版做好的照片多 `"render_ready": true` 和 `"render_v": "<tag>"`。
 - `skipped`：網頁版做不到、這張照片又有用到的項目，前端拿來提示「這些效果要在 app 看」。可能的值：
-  `clarity` `dehaze` `glow` `vignette` `sharpen` `luminanceNoise` `colorNoise` `masks`；配方來源是 RAW（`source: "raw"`）時還有 `temperature` `tint`（RAW 的白平衡伺服器做不到，用原本的 JPG 當底）。
+  `clarity` `dehaze` `glow` `vignette` `sharpen` `luminanceNoise` `colorNoise` `denoise`（app 的 AI 降噪，模型只在手機上） `masks`；配方來源是 RAW（`source: "raw"`）時還有 `temperature` `tint`（RAW 的白平衡伺服器做不到，用原本的 JPG 當底）。
 - **對著 RAW 調的紀錄（`source: "raw"`）照 app 的預覽校正**：伺服器只有相機的 JPG 可以當底，RAW 的色溫是絕對值（K）、換算不了，
   RAW 解出來的亮度和飽和度也和相機 JPG 不一樣；硬套的話室內黃光拍、在 app 把色溫拉回來的照片，網頁上會一片黃又過曝。
   app 存檔時會傳自己算好的預覽（`look`，長邊 2048），有這張就拿它當目標：找一個線性空間的 3×3 矩陣（白平衡 + 曝光 + 飽和度）

@@ -67,7 +67,7 @@
     return s;
   }
   const skippedNames = { clarity: "清晰度", dehaze: "去朦朧", glow: "光暈", vignette: "暗角", sharpen: "銳利化",
-    luminanceNoise: "明度雜訊", colorNoise: "色彩雜訊", masks: "局部調整", temperature: "色溫", tint: "色調" };
+    luminanceNoise: "明度雜訊", colorNoise: "色彩雜訊", denoise: "AI 降噪", masks: "局部調整", temperature: "色溫", tint: "色調" };
   const skippedText = (list) => t("部分效果（{list}）要在 app 裡才看得到", { list: list.map(k => t(skippedNames[k] || k)).join(t("、")) });
   function camName(k) { return (album.cameras && album.cameras[k]) || (k ? k.slice(-6) : ""); }
 

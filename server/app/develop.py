@@ -3,7 +3,7 @@
 來源一律是 JPG（有修容就用修容後的）。做的項目：曝光、色溫/色調（近似，只有 source=image 的紀錄；
 對著 RAW 調的紀錄改成照 app 傳上來的預覽校正，見 match_look）、
 亮部/陰影（模糊明暗遮罩）、對比/白色/黑色、點曲線、鮮豔度（近似）、飽和度、混色器、色輪、裁切（含旋轉/拉直）。
-清晰度、去朦朧、光暈、暈影、降噪、銳利化、遮罩不做，analyze() 會列在 skipped 裡給前端提示。
+清晰度、去朦朧、光暈、暈影、降噪（含 AI 降噪）、銳利化、遮罩不做，analyze() 會列在 skipped 裡給前端提示。
 
 手動測：python develop.py <src.jpg> <out.jpg> --recipe r.json [--max 1600]
 """
@@ -230,7 +230,7 @@ VIB_HUE = (np.array([0, 15, 30, 45, 60, 120, 150, 180, 210, 240, 270, 300, 330, 
 VIB_GAIN = 1.55
 
 VERSION = 2  # 渲染演算法版本：改了會讓畫面不同的地方就加一，快取會跟著失效
-SKIPPABLE = ("clarity", "dehaze", "glow", "vignette", "sharpen", "luminanceNoise", "colorNoise")
+SKIPPABLE = ("clarity", "dehaze", "glow", "vignette", "sharpen", "luminanceNoise", "colorNoise", "denoise")   # denoise：app 的 AI 降噪（模型只在手機上）
 RAW_ONLY = ("temperature", "tint", "sharpen", "luminanceNoise", "colorNoise")
 
 
