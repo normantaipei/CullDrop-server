@@ -691,11 +691,13 @@ chk "$(dv "{\"commit\":\"$D1\"}" $DU/restore | j '(len(d["commits"]), d["commits
 chk "$(dv '{"commit":null}' $DU/restore | j '(len(d["commits"]), d["commits"][0]["recipe"])')" "(4, {})" "restore to the original = an empty recipe"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"commit":"000000000000"}' $DU/restore)" 404 "unknown commit → 404"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":[1,2]}' $DU)" 400 "a recipe must be an object"
-for bc in '{"w":1.5,"h":1}' '{"x":0,"y":0,"w":0,"h":1}' '{"x":-0.2,"y":0,"w":0.5,"h":0.5}' '{"quarter":"a"}' '{"x":0.6,"y":0,"w":0.6,"h":1}' '[1]'; do
+for bc in '{"w":1.5,"h":1}' '{"x":0,"y":0,"w":0,"h":1}' '{"x":-0.2,"y":0,"w":0.5,"h":0.5}' '{"quarter":"a"}' '{"x":0.6,"y":0,"w":0.6,"h":1}' '[1]' \
+          '{"angle":999}' '{"angle":-45.5}' '{"quarter":7}' '{"quarter":-1}' '{"quarter":1.5}' '{"quarter":true}'; do
   chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "{\"recipe\":{\"crop\":$bc}}" $DU)" 400 "bad crop $bc → 400"
 done
 chk "$(curl -s -H "$T" -H 'Accept-Language: ja' -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"w":2}}}' $DU | j 'd["detail"]')" "切り抜き範囲が正しくありません" "bad crop message is translated"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":1,"angle":2.5,"x":0.1,"y":0.1,"w":0.8,"h":0.8}}}' $DU)" 200 "a valid crop saves"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":3,"angle":-45,"x":0,"y":0,"w":1,"h":1}}}' $DU)" 200 "crop at the app's limits (quarter 3, angle -45) saves"
 dv '{"commit":null}' $DU/restore > /dev/null
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/share/nokey/develop/$RP)" 404 "unknown share key → 404"
 chk "$(curl -s -H "$T" $DU | j 'd["commits"][0]["device"] != ""')" True "the commit records which device saved it"
@@ -975,8 +977,52 @@ chk "$(curl -s -X PUT -H "$T" -H "Content-Range: bytes 0-$((SZ-1))/$SZ" -H 'X-Sn
 head -c $((SZ*2/3)) $f > $TMP/trunc.jpg; TS=$(stat -f %z $TMP/trunc.jpg)
 R=$(curl -s -w ' %{http_code}' -X PUT -H "$T" -H "Content-Range: bytes 0-$((TS-1))/$TS" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: TRUNC.JPG' --data-binary @$TMP/trunc.jpg $B/api/uploads/aa$(printf '%038d' 7))
 chk "$(echo $R | awk '{print $NF}' | grep -cE '^(200|400|415)$')" 1 "truncated JPEG gets a clear answer"
+chk "$(echo "$R" | grep -ciE 'truncated|not processed|cannot identify|/tmp/|\.part')" 0 "…without PIL's exception text or a server path"
 TSHA=$(shasum -a 256 $TMP/trunc.jpg | awk '{print $1}')
 chk "$(ls $TMP/data/originals/${TSHA:0:2}/$TSHA.jpg 2>/dev/null | wc -l | tr -d ' ')" 0 "…the rejected file is not left in originals"
+# 副檔名是 .JPG 但內容不是圖（純文字、HTML、1 byte）：415，訊息不能帶伺服器的暫存檔路徑或 PIL 的例外文字
+printf 'this is not a picture, just text\n' > $TMP/fake_txt; printf '<html><body>hi</body></html>' > $TMP/fake_html; printf 'x' > $TMP/fake_one
+n=20
+for fk in fake_txt fake_html fake_one; do
+  n=$((n+1)); FS=$(stat -f %z $TMP/$fk)
+  for lang in zh-Hant en ja; do
+    R=$(curl -s -w ' %{http_code}' -X PUT -H "$T" -H "Accept-Language: $lang" -H "Content-Range: bytes 0-$((FS-1))/$FS" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: FAKE.JPG' --data-binary @$TMP/$fk $B/api/uploads/ab$(printf '%038d' $n))
+    chk "$(echo "$R" | awk '{print $NF}')" 415 "$fk named .JPG ($lang) → 415"
+    chk "$(echo "$R" | grep -ciE 'cannot identify|/tmp/|\.part|/Users|/data/|Errno')" 0 "…and the message has no server path / PIL text ($lang)"
+  done
+done
+FS=$(stat -f %z $TMP/fake_txt)
+chk "$(curl -s -X PUT -H "$T" -H "Content-Range: bytes 0-$((FS-1))/$FS" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: FAKE.JPG' --data-binary @$TMP/fake_txt $B/api/uploads/ab$(printf '%038d' 30) | j 'd["detail"]')" "只接受 JPEG" "non-image: plain 只接受 JPEG"
+chk "$(curl -s -X PUT -H "$T" -H 'Accept-Language: en' -H "Content-Range: bytes 0-$((FS-1))/$FS" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: FAKE.JPG' --data-binary @$TMP/fake_txt $B/api/uploads/ab$(printf '%038d' 31) | j 'd["detail"]')" "Only JPEG is accepted" "…translated (en)"
+$PY -c "
+from PIL import Image
+Image.new('RGB', (64, 64), (200, 30, 30)).save('$TMP/fake.png')"
+FS=$(stat -f %z $TMP/fake.png)
+chk "$(curl -s -X PUT -H "$T" -H "Content-Range: bytes 0-$((FS-1))/$FS" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: FAKEPNG.JPG' --data-binary @$TMP/fake.png $B/api/uploads/ab$(printf '%038d' 32) | j 'd["detail"]')" "只接受 JPEG（PNG）" "a PNG named .JPG still says which format it is"
+
+echo "— 相簿資料的驗證（拍攝日、標題、備註）"
+pa() { curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "$T" -H 'Content-Type: application/json' -d "$1" $B/api/manage/albums/qa_gap; }
+for bd in 'not-a-date' '2026-13-45' '2026/12/20' '<script>alert(1)</script>' '2026-02-30' '20261220' ' 2026-12-20' '2026-12-20T00:00:00'; do
+  chk "$(pa "{\"shoot_date\":\"$bd\"}")" 400 "patch shoot_date '$bd' → 400"
+done
+chk "$(curl -s -X PATCH -H "$T" -H 'Accept-Language: ja' -H 'Content-Type: application/json' -d '{"shoot_date":"not-a-date"}' $B/api/manage/albums/qa_gap | j 'd["detail"]')" "撮影日は YYYY-MM-DD の形式にしてください" "…translated (ja)"
+chk "$(curl -s -X PATCH -H "$T" -H 'Accept-Language: en' -H 'Content-Type: application/json' -d '{"shoot_date":"not-a-date"}' $B/api/manage/albums/qa_gap | j 'd["detail"]')" "The shoot date must be YYYY-MM-DD" "…translated (en)"
+chk "$(curl -s -X PATCH -H "$T" -H 'Content-Type: application/json' -d '{"shoot_date":"2026-12-20"}' $B/api/manage/albums/qa_gap | j 'd["shoot_date"]')" "2026-12-20" "a real date saves"
+chk "$(curl -s -X PATCH -H "$T" -H 'Content-Type: application/json' -d '{"notes":"n1"}' $B/api/manage/albums/qa_gap | j '(d["shoot_date"], d["notes"])')" "('2026-12-20', 'n1')" "a patch without shoot_date leaves it alone"
+chk "$(curl -s -X PATCH -H "$T" -H 'Content-Type: application/json' -d '{"shoot_date":""}' $B/api/manage/albums/qa_gap | j 'd["shoot_date"]')" None "empty shoot_date clears it"
+chk "$(pa '{"title":""}')" 400 "patch empty title → 400"
+chk "$(pa '{"title":"   "}')" 400 "patch blank title → 400"
+chk "$(pa "{\"title\":\"$(printf 'a%.0s' $(seq 201))\"}")" 400 "patch title over 200 chars → 400"
+chk "$(pa "{\"title\":\"$(printf 'a%.0s' $(seq 200))\"}")" 200 "200-char title is fine"
+$PY -c "
+import json
+json.dump({'notes': 'n' * 10001}, open('$TMP/notes_long.json', 'w')); json.dump({'notes': 'n' * 10000}, open('$TMP/notes_ok.json', 'w'))"
+chk "$(pa @$TMP/notes_long.json)" 400 "patch notes over 10000 chars → 400"
+chk "$(pa @$TMP/notes_ok.json)" 200 "10000-char notes are fine"
+chk "$(curl -s -X PATCH -H "$T" -H 'Content-Type: application/json' -d '{"title":"qa_gap","notes":""}' $B/api/manage/albums/qa_gap | j '(d["title"], d["notes"])')" "('qa_gap', '')" "empty notes still clears (what the app sends)"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"slug":"qa_baddate","shoot_date":"2026-13-45"}' $B/api/manage/albums)" 400 "create album with a bad shoot_date → 400"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/manage/albums/qa_baddate)" 404 "…and the album was not created"
+
 # 被拒的上傳要像 415 那樣被忘掉：不留半成品、不佔同時上傳的名額、可以用同一個 id 從 0 重傳
 chk "$(curl -s -o /dev/null -w '%{http_code}' -I -H "$T" $B/api/uploads/aa$(printf '%038d' 7))" 404 "…the rejected truncated upload is forgotten (HEAD → 404)"
 chk "$(curl -s -X PUT -H "$T" -H "Content-Range: bytes 0-$(( $(stat -f %z $TMP/DSC00003.JPG)-1 ))/$(stat -f %z $TMP/DSC00003.JPG)" -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: TRUNC.JPG' --data-binary @$TMP/DSC00003.JPG $B/api/uploads/aa$(printf '%038d' 7) | j 'd.get("complete")')" True "…and the same id can start over with the good file"

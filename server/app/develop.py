@@ -262,14 +262,14 @@ def effective(recipe: dict) -> dict:
 
 
 def crop_ok(crop) -> bool:
-    """存檔時檢查 DevelopCrop：quarter 是整數、angle 是有限數字、x/y/w/h 是 0..1 且框在畫面內、寬高大於 0。
+    """存檔時檢查 DevelopCrop：quarter 是 0～3 的整數、angle 在 ±45 度內（和 app 的範圍一樣）、x/y/w/h 是 0..1 且框在畫面內、寬高大於 0。
     沒有 crop（null）也算對。容許一點浮點誤差。"""
     if crop is None:
         return True
     if not isinstance(crop, dict):
         return False
     q = crop.get("quarter", 0)
-    if isinstance(q, bool) or not isinstance(q, int):
+    if isinstance(q, bool) or not isinstance(q, int) or not 0 <= q <= 3:   # app 只會送 0～3
         return False
     vals = {}
     for k, d in (("angle", 0), ("x", 0), ("y", 0), ("w", 1), ("h", 1)):
@@ -281,7 +281,7 @@ def crop_ok(crop) -> bool:
         vals[k] = float(v)
     e = 1e-6
     x, y, w, h = vals["x"], vals["y"], vals["w"], vals["h"]
-    return x >= -e and y >= -e and w > e and h > e and x + w <= 1 + e and y + h <= 1 + e
+    return abs(vals["angle"]) <= 45 + e and x >= -e and y >= -e and w > e and h > e and x + w <= 1 + e and y + h <= 1 + e
 
 
 def geometry(img: Image.Image, crop: dict | None) -> Image.Image:

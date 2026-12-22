@@ -1061,7 +1061,9 @@ def finalize_upload(row, tmp: Path) -> dict:
                 raise ValueError(im.format)
             im.verify()
     except Exception as e:
-        _reject(row, tmp, 415, f"只接受 JPEG（{e}）")
+        # 只把認得的格式名（PNG、HEIF…）回給對方；PIL 的例外文字會帶伺服器上的暫存檔路徑，不能外露
+        fmt = str(e) if isinstance(e, ValueError) and re.fullmatch(r"[A-Z0-9]{2,12}", str(e)) else None
+        _reject(row, tmp, 415, f"只接受 JPEG（{fmt}）" if fmt else "只接受 JPEG")
 
     sha = sha256_path(tmp)
     size = tmp.stat().st_size
@@ -1084,7 +1086,8 @@ def finalize_upload(row, tmp: Path) -> dict:
             for og in og_path(sha).parent.glob(f"{sha}_og*.jpg"):     # 連結預覽圖（每個版本一張）
                 _unlink(og)
             _unlink(dest)
-        _reject(row, tmp, 400, f"無法讀取圖片：{e}")
+        print(f"upload {row['id']}: can't decode: {e}", flush=True)    # 細節只留在伺服器的 log，不回給對方
+        _reject(row, tmp, 400, "無法讀取圖片，檔案可能不完整")
 
     now = time.time()
     with db() as con:
@@ -1274,10 +1277,34 @@ def manage_albums(request: Request, authorization: Optional[str] = Header(None))
         return {"single_album": False, "albums": [album_json(con, a) for a in rows]}
 
 
+TITLE_MAX, NOTES_MAX = 200, 10000
+
+
+def _check_album_fields(body, patch: bool):
+    """標題、拍攝日、備註會出現在公開的返圖頁和連結預覽，存之前先擋掉不合理的值。
+    shoot_date 只收 YYYY-MM-DD（真的有這一天）；空字串 = 清掉日期。"""
+    d = body.shoot_date
+    if d:
+        try:
+            ok = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)) and time.strptime(d, "%Y-%m-%d")
+        except ValueError:
+            ok = False
+        if not ok:
+            raise HTTPException(400, "拍攝日期格式要是 YYYY-MM-DD")
+    if body.title is not None:
+        if patch and not body.title.strip():
+            raise HTTPException(400, "相簿標題不能是空的")
+        if len(body.title) > TITLE_MAX:
+            raise HTTPException(400, f"相簿標題太長（最多 {TITLE_MAX} 字）")
+    if body.notes is not None and len(body.notes) > NOTES_MAX:
+        raise HTTPException(400, f"備註太長（最多 {NOTES_MAX} 字）")
+
+
 def _create_album(body: AlbumIn, request: Request, authorization: Optional[str]):
     require_device(request, authorization)
     if not SLUG_RE.match(body.slug):
         raise HTTPException(400, "相簿名稱只能用文字、數字、. _ -")
+    _check_album_fields(body, patch=False)
     with db() as con:
         a = ensure_album(con, body.slug, body.title, body.shoot_date)
         if body.notes is not None:
@@ -1322,10 +1349,13 @@ def manage_album(slug: str, request: Request, authorization: Optional[str] = Hea
 @app.patch("/api/manage/albums/{slug}")
 def manage_patch_album(slug: str, body: AlbumPatch, request: Request, authorization: Optional[str] = Header(None)):
     require_device(request, authorization)
+    _check_album_fields(body, patch=True)
     with db() as con:
         a = album_by_slug(con, slug)
         con.execute("UPDATE albums SET title=COALESCE(?, title), shoot_date=COALESCE(?, shoot_date), notes=COALESCE(?, notes), updated_at=? WHERE id=?",
                     (body.title, body.shoot_date, body.notes, time.time(), a["id"]))
+        if body.shoot_date == "":      # 空字串 = 清掉日期（存 NULL，不留空字串）
+            con.execute("UPDATE albums SET shoot_date=NULL WHERE id=?", (a["id"],))
         return album_json(con, album_by_slug(con, slug))
 
 

@@ -107,4 +107,4 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 ## 存檔驗證
 
-`POST /api/share/{key}/develop/{photo}` 的 `recipe.crop` 若有，必須是物件：`quarter` 整數、`angle` 數字或 null、`x y w h` 是 0–1 的數字且 `w,h > 0`、`x+w ≤ 1`、`y+h ≤ 1`；不合就 400「裁切範圍不正確」（三語）。app 送的裁切本來就在範圍內，舊版不受影響。
+`POST /api/share/{key}/develop/{photo}` 的 `recipe.crop` 若有，必須是物件：`quarter` 是 0–3 的整數、`angle` 是 ±45 內的數字或 null、`x y w h` 是 0–1 的數字且 `w,h > 0`、`x+w ≤ 1`、`y+h ≤ 1`；不合就 400「裁切範圍不正確」（三語）。app 送的裁切本來就在範圍內，舊版不受影響。
