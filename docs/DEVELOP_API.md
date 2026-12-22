@@ -107,4 +107,4 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 ## 存檔驗證
 
-`POST /api/share/{key}/develop/{photo}` 的 `recipe.crop` 若有，必須是物件：`quarter` 整數、`angle` 數字或 null、`x y w h` 是 0–1 的數字且 `w,h > 0`、`x+w ≤ 1`、`y+h ≤ 1`、`flipH` `flipV` 若有要是布林、`distortion` 若有要是 −100–100 的數字（翻轉和鏡頭校正，SERVER_API 10；算圖的順序是鏡頭校正 → 轉 90° → 翻 → 拉直 → 裁，和 app 的 `DevelopGeometry` 一樣）；不合就 400「裁切範圍不正確」（三語）。app 送的裁切本來就在範圍內，舊版不受影響。
+`POST /api/share/{key}/develop/{photo}` 的 `recipe.crop` 若有，必須是物件：`quarter` 整數、`angle` 數字或 null、`x y w h` 是 0–1 的數字且 `w,h > 0`、`x+w ≤ 1`、`y+h ≤ 1`、`flipH` `flipV` 若有要是布林、`distortion` `perspectiveV` `perspectiveH` 若有要是 −100–100 的數字（翻轉和鏡頭校正 SERVER_API 10、透視校正 11；算圖的順序是鏡頭校正 → 轉 90° → 翻 → 透視 → 拉直 → 裁，和 app 的 `DevelopGeometry` 一樣）；不合就 400「裁切範圍不正確」（三語）。app 送的裁切本來就在範圍內，舊版不受影響。

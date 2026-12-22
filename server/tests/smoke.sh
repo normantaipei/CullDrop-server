@@ -191,7 +191,7 @@ R=$(curl -s -X PUT -H "$T" -H 'Content-Type: application/json' -d '{"name":"W","
 WK=$(echo $R | j 'd["share_key"]')
 
 echo "— 版本：app 靠它知道伺服器要不要更新"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 10 "api level reported"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 11 "api level reported"
 
 echo "— 人物同步：名字 → 照片，帶版本寫入"
 FT=$B/api/manage/albums/cos_2026/face-tags; T2="Authorization: Bearer tok2"
@@ -228,7 +228,7 @@ F1=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA1; F2=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA2
 fpost() { curl -s -o $TMP/fs.json -w '%{http_code}' -X POST -H "$1" -H 'Content-Type: application/json' -d "$2" $FS; }
 chk "$(curl -s -o /dev/null -w '%{http_code}' $FS)" 401 "face sync needs token"
 chk "$(curl -s -H "$T" $FS | j '(d["epoch"], d["seq"], d["more"], d["records"])')" "('', 0, False, [])" "empty at first"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 10 "api level 10 (reported)"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 11 "api level 11 (reported)"
 NOPE=$(printf 'f%.0s' {1..64})
 chk "$(fpost "$T" "{\"source\":\"one\",\"epoch\":\"\",\"people\":[{\"id\":\"$P1\",\"name\":\" Saki \",\"created\":1},{\"id\":\"bad\"}],\"scans\":[{\"photo\":\"$J2\",\"faces\":[{\"id\":\"$F1\",\"person\":\"$P1\",\"vector\":\"AAEC\",\"box\":[0.1,0.2,0.3,0.4]},{\"id\":\"$F2\",\"person\":\"nope\"}]},{\"photo\":\"$NOPE\",\"faces\":[]}]}")" 200 "first scan accepted"
 EPF=$(j 'd["epoch"]' < $TMP/fs.json)
@@ -356,7 +356,7 @@ R=$(curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Conte
 chk "$(echo $R | j 'd["album"]')" "2026_11_15_殘星會" "chinese album name kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["tags"]')" "['人像', 'AI_VISION']" "chinese tags kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["creator"]')" "諾曼" "chinese creator kept"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 10 "api level 10"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 11 "api level 11"
 # 相簿清單每張帶進伺服器的時間（app「依上傳日期」排序用）：管理 API 和返圖頁的清單都有，是剛才的時間
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'all(isinstance(p["uploaded_at"], float) and abs(p["uploaded_at"] - __import__("time").time()) < 600 for p in d["photos"])')" True "manage listing carries uploaded_at"
 chk "$(curl -s $B/api/share/$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["share_key"]') | j 'all(isinstance(p["uploaded_at"], float) for p in d["photos"])')" True "share listing carries uploaded_at"
@@ -696,10 +696,10 @@ for bc in '{"w":1.5,"h":1}' '{"x":0,"y":0,"w":0,"h":1}' '{"x":-0.2,"y":0,"w":0.5
 done
 chk "$(curl -s -H "$T" -H 'Accept-Language: ja' -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"w":2}}}' $DU | j 'd["detail"]')" "切り抜き範囲が正しくありません" "bad crop message is translated"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":1,"angle":2.5,"x":0.1,"y":0.1,"w":0.8,"h":0.8}}}' $DU)" 200 "a valid crop saves"
-for bc in '{"flipH":1}' '{"flipV":"yes"}' '{"distortion":"a"}' '{"distortion":150}' '{"distortion":true}'; do
+for bc in '{"flipH":1}' '{"flipV":"yes"}' '{"distortion":"a"}' '{"distortion":150}' '{"distortion":true}' '{"perspectiveV":"a"}' '{"perspectiveH":-101}'; do
   chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "{\"recipe\":{\"crop\":$bc}}" $DU)" 400 "bad crop $bc → 400"
 done
-chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":1,"angle":-3,"x":0,"y":0,"w":1,"h":1,"flipH":true,"flipV":true,"distortion":37.5}}}' $DU)" 200 "a crop with flips and lens correction saves"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":1,"angle":-3,"x":0,"y":0,"w":1,"h":1,"flipH":true,"flipV":true,"distortion":37.5,"perspectiveV":33.3,"perspectiveH":-12}}}' $DU)" 200 "a crop with flips, lens and perspective correction saves"
 GEO=$($PY - "$ROOT/server" 2>&1 <<'PYEOF'
 # 裁切的幾何：翻轉、鏡頭校正要和 app 的 DevelopGeometry 一樣（數字和 app 的 GeometryChecks.swift 是同一組）
 import sys
@@ -729,6 +729,34 @@ ex, ey = develop.lens_source(123, 77, 600, 400, 70)
 chk = Image.new("RGB", (600, 400), (0, 0, 0)); ImageDraw.Draw(chk).ellipse((float(ex) - 6, float(ey) - 6, float(ex) + 6, float(ey) + 6), fill=(255, 255, 255))
 out = develop.lens(chk, 70)
 assert out.getpixel((123, 77))[0] > 200, ("mesh lands where the formula says", out.getpixel((123, 77)))
+# 透視校正：數字和 app 同一組；往上收的兩條線拉到對的量要變平行；四個角沒有空白
+for v, h, x, y, sx, sy in [(100, 0, 0, 0, 116.129, 77.4194), (100, 0, 600, 400, 600, 400), (-60, 70, 450, 100, 422.2749, 118.4834), (0, -100, 0, 200, 0, 200), (30, 30, 123, 321, 148.3242, 303.688)]:
+    a, b = develop.perspective_source(x, y, 600, 400, v, h)
+    assert abs(a - sx) < 1e-3 and abs(b - sy) < 1e-3, ("perspective", v, h, x, y, a, b)
+tower = Image.new("RGB", (600, 400), (255, 255, 255)); td = ImageDraw.Draw(tower)
+td.line((200, 0, 140, 400), fill=(0, 0, 0), width=5); td.line((400, 0, 460, 400), fill=(0, 0, 0), width=5)
+def gap(img, y):
+    xs = [x for x in range(img.width) if img.getpixel((x, y))[0] < 128]
+    mid = (xs[0] + xs[-1]) / 2
+    left, right = [x for x in xs if x < mid], [x for x in xs if x >= mid]
+    return sum(right) / len(right) - sum(left) / len(left)
+assert gap(tower, 360) / gap(tower, 40) > 1.4
+up = develop.perspective(tower, 30 / 160 / develop.PERSPECTIVE_TILT * 100, 0)
+assert up.size == (600, 400) and abs(gap(up, 30) - gap(up, 370)) < 4 and abs(gap(up, 30) - gap(up, 200)) < 4, ("leaning lines become parallel", gap(up, 30), gap(up, 200), gap(up, 370))
+assert all(min(up.getpixel(p)) > 230 for p in [(0, 0), (599, 0), (0, 399), (599, 399), (300, 0), (300, 399)]), "no empty edges"
+# 對位：一張鋸齒波的圖（一個像素差 12 階），校正後每個像素要等於「公式說的那個來源位置」的值；差半個像素就會差 6 階
+import numpy as np
+wave = lambda t: 255 * np.abs((t % 40) - 20) / 20
+yy, xx = np.mgrid[0:400, 0:600] + 0.5
+saw = Image.fromarray(np.dstack([wave(xx), wave(yy), np.zeros_like(xx)]).astype(np.uint8))
+got = np.asarray(develop.perspective(saw, 30, 30), np.float32)
+sx, sy = develop.perspective_source(xx, yy, 600, 400, 30, 30)
+err = (np.abs(got[..., 0] - wave(sx)).mean() + np.abs(got[..., 1] - wave(sy)).mean()) / 2
+off = (np.abs(got[..., 0] - wave(sx + 0.5)).mean() + np.abs(got[..., 1] - wave(sy + 0.5)).mean()) / 2
+assert err < 2.5 and off > err * 2, ("the transform lands where the formula says", err, off)
+assert develop.perspective(tower, 0, 0) is tower
+q = develop.geometry(im, {"quarter": 1, "perspectiveV": 70, "perspectiveH": -40}); t = develop.geometry(develop.geometry(im, {"perspectiveV": -40, "perspectiveH": -70}), {"quarter": 1})
+assert q.size == t.size == (200, 300) and all(sum(abs(a - b) for a, b in zip(px(q, u, v), px(t, u, v))) < 40 for u, v in [(.1, .1), (.8, .2), (.2, .8), (.9, .9), (.7, .7)]), "perspective is applied in the turned frame"
 print("geometry ok")
 PYEOF
 )
@@ -889,7 +917,7 @@ BFX='(m.render_sweep(force=True), 0)[1]'; BF >/dev/null
 chk "$(ls $TMP/data/render/*/ | grep "_${FL}_" | grep -c '_app_o.jpg')" 1 "cleanup keeps it"
 dv '{"recipe":{"version":1,"source":"image","basic":{"exposure":0.1}}}' >/dev/null
 chk "$(curl -s $RR | j '(d["tag"][:1], d["state"])')" "('v', 'none')" "a new edit: the old finished photo no longer applies"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 10 "server API 10"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 11 "server API 11"
 EJ=$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')
 chk "${#EJ}" 16 "export makes a job"
 chk "$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')" "$EJ" "the same photos + edits = the same job"

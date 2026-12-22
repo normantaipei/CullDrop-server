@@ -2,7 +2,7 @@
 
 來源一律是 JPG（有修容就用修容後的）。做的項目：曝光、色溫/色調（近似，只有 source=image 的紀錄；
 對著 RAW 調的紀錄改成照 app 傳上來的預覽校正，見 match_look）、
-亮部/陰影（模糊明暗遮罩）、對比/白色/黑色、點曲線、鮮豔度（近似）、飽和度、混色器、色輪、裁切（含旋轉/翻轉/拉直/鏡頭校正）。
+亮部/陰影（模糊明暗遮罩）、對比/白色/黑色、點曲線、鮮豔度（近似）、飽和度、混色器、色輪、裁切（含旋轉/翻轉/拉直/鏡頭校正/透視校正）。
 清晰度、去朦朧、光暈、暈影、降噪（含 AI 降噪）、銳利化、遮罩不做，analyze() 會列在 skipped 裡給前端提示。
 
 手動測：python develop.py <src.jpg> <out.jpg> --recipe r.json [--max 1600]
@@ -263,7 +263,8 @@ def effective(recipe: dict) -> dict:
 
 def crop_ok(crop) -> bool:
     """存檔時檢查 DevelopCrop：quarter 是整數、angle 是有限數字、x/y/w/h 是 0..1 且框在畫面內、寬高大於 0；
-    有 flipH / flipV 的話要是布林，有 distortion 的話要是 −100..100 的數字。沒有 crop（null）也算對。容許一點浮點誤差。"""
+    有 flipH / flipV 的話要是布林，有 distortion、perspectiveV、perspectiveH 的話要是 −100..100 的數字。
+    沒有 crop（null）也算對。容許一點浮點誤差。"""
     if crop is None:
         return True
     if not isinstance(crop, dict):
@@ -273,9 +274,10 @@ def crop_ok(crop) -> bool:
         return False
     if any(not isinstance(crop.get(k, False), bool) for k in ("flipH", "flipV")):
         return False
-    lens = crop.get("distortion", 0)
-    if isinstance(lens, bool) or not isinstance(lens, (int, float)) or not math.isfinite(lens) or abs(lens) > 100:
-        return False
+    for k in ("distortion", "perspectiveV", "perspectiveH"):
+        amount = crop.get(k, 0)
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not math.isfinite(amount) or abs(amount) > 100:
+            return False
     vals = {}
     for k, d in (("angle", 0), ("x", 0), ("y", 0), ("w", 1), ("h", 1)):
         v = crop.get(k, d)
@@ -291,7 +293,7 @@ def crop_ok(crop) -> bool:
 
 def geometry(img: Image.Image, crop: dict | None) -> Image.Image:
     """DevelopCrop：先做鏡頭校正 distortion，順時針轉 quarter×90°，在轉完的畫面裡左右翻 flipH、上下翻 flipV，
-    再拉直 angle 度（放大填滿畫框），最後裁 x/y/w/h（畫框比例、y 由上往下）。順序和 app 的 DevelopGeometry 一樣"""
+    透視校正 perspectiveV / perspectiveH，再拉直 angle 度（放大填滿畫框），最後裁 x/y/w/h（畫框比例、y 由上往下）。順序和 app 的 DevelopGeometry 一樣"""
     if not crop:
         return img
     img = lens(img, float(crop.get("distortion", 0) or 0))
@@ -301,6 +303,7 @@ def geometry(img: Image.Image, crop: dict | None) -> Image.Image:
         img = img.transpose(Image.FLIP_LEFT_RIGHT)
     if crop.get("flipV"):
         img = img.transpose(Image.FLIP_TOP_BOTTOM)
+    img = perspective(img, float(crop.get("perspectiveV", 0) or 0), float(crop.get("perspectiveH", 0) or 0))
     angle = float(crop.get("angle", 0) or 0)
     W, H = img.size
     if angle:
@@ -351,6 +354,39 @@ def lens(img: Image.Image, amount: float, cells: int = 64) -> Image.Image:
             quad = (sx[j, i], sy[j, i], sx[j + 1, i], sy[j + 1, i], sx[j + 1, i + 1], sy[j + 1, i + 1], sx[j, i + 1], sy[j, i + 1])   # 左上、左下、右下、右上
             mesh.append(((xs[i], ys[j], xs[i + 1], ys[j + 1]), tuple(float(v) for v in quad)))
     return img.transform((W, H), Image.MESH, mesh, Image.BICUBIC)
+
+
+PERSPECTIVE_TILT = 0.24   # 滑桿拉到底的斜率，和 app 的 DevelopPerspective.maxTilt 一樣
+
+
+def _tilts(vertical, horizontal):
+    v = max(-1.0, min(1.0, vertical / 100)) * PERSPECTIVE_TILT
+    h = max(-1.0, min(1.0, horizontal / 100)) * PERSPECTIVE_TILT
+    return v, h, 1 - abs(v) - abs(h)
+
+
+def perspective_source(x, y, W, H, vertical, horizontal):
+    """透視校正後畫面上的 (x, y)（像素）是原畫面上的哪裡。和 app 的 DevelopPerspective 同一套算式：
+    以中心為原點、X Y 各除以半寬半高，取 k·(X, Y) / (1 − v·Y − h·X)，k = 1 − |v| − |h|（放大到剛好沒有空白）"""
+    v, h, k = _tilts(vertical, horizontal)
+    hw, hh = W / 2, H / 2
+    X, Y = x - hw, y - hh
+    s = k / (1 - v * Y / hh - h * X / hw)
+    return hw + X * s, hh + Y * s
+
+
+def perspective(img: Image.Image, vertical: float, horizontal: float) -> Image.Image:
+    """透視校正（各 −100..100，都是 0 = 不動）：垂直正的把上面拉寬，水平正的把左邊拉高。尺寸不變"""
+    if not (vertical or horizontal) or not (math.isfinite(vertical) and math.isfinite(horizontal)):
+        return img
+    v, h, k = _tilts(vertical, horizontal)
+    W, H = img.size
+    hw, hh = W / 2, H / 2
+    # PIL 的 PERSPECTIVE：來源 = (a·x + b·y + c, d·x + e·y + f) / (g·x + i·y + 1)，x y 是像素中心（PIL 自己加 0.5）、
+    # 算出來的也是連續座標，所以直接把 perspective_source 展開、分母的常數項除成 1 就好
+    gx, gy, d0 = -h / hw, -v / hh, 1 + v + h
+    coeffs = tuple(t / d0 for t in (k + hw * gx, hw * gy, hw * (d0 - k), hh * gx, k + hh * gy, hh * (d0 - k), gx, gy))
+    return img.transform((W, H), Image.PERSPECTIVE, coeffs, Image.BICUBIC)
 
 
 def _affine(W, H, deg, scale):
