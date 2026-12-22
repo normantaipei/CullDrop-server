@@ -46,20 +46,20 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 打包也可以帶輸出設定（見下一節）：`POST /api/share/{key}/export?min_stars=0&src=edit&size=fb&aspect=4x5&frame=bar`。
 有設定時 zip 裡每張只放一個 `<原檔名>_edit.jpg`（`src=edit`：調色版 → 修容版 → 原圖；`src=orig`：原圖），照設定裁、加框、縮。設定不同就是不同的 `job`。
-設定的值寫錯（不在下一節列的值裡）→ 400「輸出設定不正確（<參數名>）」，不會開始打包。
 
 ## 下載前的輸出設定（裁切比例、相機資訊邊框、FB 優化輸出）
 
 返圖頁按下載、「存到照片」、「全部 JPG」都先開設定面板，和 app 的「輸出」同一套規則（`server/app/shape.py`，對照 app 的 `ShareSize.swift`、`PhotoFrame.swift`）：裁比例 → 加邊框 → 縮尺寸。
 
 `GET|HEAD /shaped/{key}/{photo_id}?src=edit|orig&size=original|fb&aspect=original|4x5|1x1|2x3|9x16&frame=none|bar|barDark|gallery&lens=1&date=1`
-- 照設定做好的 JPG（q95，帶原圖的 EXIF、方向改成 1），檔名 `<原檔名>_edit.jpg`。設定什麼都沒動就直接給那張原檔（原本的檔名）。
-- 參數可以不帶（= 預設）；帶了但不是上面列的值（例 `size=xx`、`aspect=3x2`、`frame=red`、`src=raw`，`lens` `date` 只收 `0 1 false true`）→ 400「輸出設定不正確（<參數名>）」（三語）。
-  2026-12-22 以前是當成預設、回 200 和原尺寸，寫錯了看不出來。返圖頁送的值都在清單裡；app 不用這個端點。
+- 照設定做好的 JPG（q95，帶原圖的 EXIF、方向改成 1），檔名 `<原檔名>_edit.jpg`。設定什麼都沒動就直接給那張原檔（原本的檔名）。不認得的值當預設。
 - `size=fb`：整張（含邊框）長邊 2048（2026-12 實測 FB 網頁版長邊超過 2048 會被縮回 2048、2048 以下只重壓）。只用 JPEG 縮小解碼解到夠用的大小（多留 25%），61MP 約 0.2 秒、峰值約 150 MB。
 - `aspect`：照片直的用直的比例、橫的用橫的，從正中間裁。`frame`：白色／黑色資訊列（短邊 12%）、白框（四邊 4.5%、底 17%），字是原圖 EXIF 的機型、焦距、光圈、快門、ISO、鏡頭、日期。字型用 DejaVu（`fonts-dejavu-core`，安裝腳本和 Docker 會裝）；找不到就用 Pillow 內建的。
 - `src=edit` 而調色版還沒做好 → 409「調色版還沒做好」（頁面先走 `/render` 等它做好）。
 - `preview=1`：設定面板的預覽（長邊 1000、不留快取），`X-Culldrop-Shot-Info: 0` 表示原圖沒有相機資訊、邊框上不會有字。
+- **參數寫錯回 400（2026-12-22 起）**：參數可以不帶（= 預設）；帶了但不是上面列的值（例 `size=xx`、`aspect=3x2`、`frame=red`、`src=raw`，`lens` `date` 只收 `0 1 false true`）
+  → 400「輸出設定不正確（<參數名>）」（三語）。打包（`POST /api/share/{key}/export`）帶這些參數時也一樣，不會開始打包。
+  以前是當成預設、回 200 和原尺寸，寫錯了看不出來。返圖頁送的值都在清單裡；app 不用這兩個端點。
 - 成品放 `render/shaped/`，同一份來源＋設定只做一次，72 小時沒人拿就刪。原尺寸的整台同時最多做 `CULLDROP_SHAPE_WORKERS`（預設 1）張（slot 檔鎖、跨 worker）；FB 優化輸出和預覽每個 worker 同時兩張。
 
 ## app 傳上來的全尺寸成品（SERVER_API 8）
