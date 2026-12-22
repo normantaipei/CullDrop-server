@@ -2,7 +2,7 @@
 
 來源一律是 JPG（有修容就用修容後的）。做的項目：曝光、色溫/色調（近似，只有 source=image 的紀錄；
 對著 RAW 調的紀錄改成照 app 傳上來的預覽校正，見 match_look）、
-亮部/陰影（模糊明暗遮罩）、對比/白色/黑色、點曲線、鮮豔度（近似）、飽和度、混色器、色輪、裁切（含旋轉/拉直）。
+亮部/陰影（模糊明暗遮罩）、對比/白色/黑色、點曲線、鮮豔度（近似）、飽和度、混色器、色輪、裁切（含旋轉/翻轉/拉直/鏡頭校正）。
 清晰度、去朦朧、光暈、暈影、降噪（含 AI 降噪）、銳利化、遮罩不做，analyze() 會列在 skipped 裡給前端提示。
 
 手動測：python develop.py <src.jpg> <out.jpg> --recipe r.json [--max 1600]
@@ -262,14 +262,19 @@ def effective(recipe: dict) -> dict:
 
 
 def crop_ok(crop) -> bool:
-    """存檔時檢查 DevelopCrop：quarter 是整數、angle 是有限數字、x/y/w/h 是 0..1 且框在畫面內、寬高大於 0。
-    沒有 crop（null）也算對。容許一點浮點誤差。"""
+    """存檔時檢查 DevelopCrop：quarter 是整數、angle 是有限數字、x/y/w/h 是 0..1 且框在畫面內、寬高大於 0；
+    有 flipH / flipV 的話要是布林，有 distortion 的話要是 −100..100 的數字。沒有 crop（null）也算對。容許一點浮點誤差。"""
     if crop is None:
         return True
     if not isinstance(crop, dict):
         return False
     q = crop.get("quarter", 0)
     if isinstance(q, bool) or not isinstance(q, int):
+        return False
+    if any(not isinstance(crop.get(k, False), bool) for k in ("flipH", "flipV")):
+        return False
+    lens = crop.get("distortion", 0)
+    if isinstance(lens, bool) or not isinstance(lens, (int, float)) or not math.isfinite(lens) or abs(lens) > 100:
         return False
     vals = {}
     for k, d in (("angle", 0), ("x", 0), ("y", 0), ("w", 1), ("h", 1)):
@@ -285,11 +290,17 @@ def crop_ok(crop) -> bool:
 
 
 def geometry(img: Image.Image, crop: dict | None) -> Image.Image:
-    """DevelopCrop：先順時針轉 quarter×90°，再拉直 angle 度（放大填滿畫框），最後裁 x/y/w/h（畫框比例、y 由上往下）"""
+    """DevelopCrop：先做鏡頭校正 distortion，順時針轉 quarter×90°，在轉完的畫面裡左右翻 flipH、上下翻 flipV，
+    再拉直 angle 度（放大填滿畫框），最後裁 x/y/w/h（畫框比例、y 由上往下）。順序和 app 的 DevelopGeometry 一樣"""
     if not crop:
         return img
+    img = lens(img, float(crop.get("distortion", 0) or 0))
     for _ in range(int(crop.get("quarter", 0)) % 4):
         img = img.transpose(Image.ROTATE_270)
+    if crop.get("flipH"):
+        img = img.transpose(Image.FLIP_LEFT_RIGHT)
+    if crop.get("flipV"):
+        img = img.transpose(Image.FLIP_TOP_BOTTOM)
     angle = float(crop.get("angle", 0) or 0)
     W, H = img.size
     if angle:
@@ -302,6 +313,44 @@ def geometry(img: Image.Image, crop: dict | None) -> Image.Image:
     if (x, y, w, h) != (0, 0, 1, 1):
         img = img.crop((round(x * W), round(y * H), round((x + w) * W), round((y + h) * H)))
     return img
+
+
+def lens_source(x, y, W, H, amount):
+    """鏡頭校正後畫面上的 (x, y)（像素，可以是陣列）是原圖上的哪裡。和 app 的 DevelopLens 同一套算式：
+    半徑以半條對角線為 1；正的（修魚眼／桶狀）取 atan(c·s·r)/c、c = 1.5×量，s 讓長邊中點剛好貼邊；
+    負的（修枕狀）取 tan(c·s·r)/c、c = 量，s 讓四個角剛好貼邊"""
+    a = min(1.0, abs(amount) / 100)
+    cx, cy, half = W / 2, H / 2, math.hypot(W, H) / 2
+    dx, dy = (np.asarray(x, np.float64) - cx) / half, (np.asarray(y, np.float64) - cy) / half
+    r = np.maximum(np.hypot(dx, dy), 1e-9)
+    if amount > 0:
+        c = 1.5 * a
+        edge = min(W, H) / 2 / half
+        k = np.arctan(c * math.tan(c * edge) / (c * edge) * r) / (c * r)
+    else:
+        c = a
+        k = np.tan(c * math.atan(c) / c * r) / (c * r)
+    return cx + dx * k * half, cy + dy * k * half
+
+
+def lens(img: Image.Image, amount: float, cells: int = 64) -> Image.Image:
+    """鏡頭校正（−100..100，0 = 不動）：把畫面切成小格，每格的四個角照 lens_source 找原圖的位置，格子裡用雙線性帶過去。
+    變形很平滑，64 格和逐像素算差不到半個像素"""
+    if not amount or not math.isfinite(amount):
+        return img
+    W, H = img.size
+    nx = max(1, min(cells, W // 8))
+    ny = max(1, min(cells, H // 8))
+    xs = [round(i * W / nx) for i in range(nx + 1)]
+    ys = [round(j * H / ny) for j in range(ny + 1)]
+    gx, gy = np.meshgrid(np.asarray(xs, np.float64), np.asarray(ys, np.float64))
+    sx, sy = lens_source(gx, gy, W, H, amount)
+    mesh = []
+    for j in range(ny):
+        for i in range(nx):
+            quad = (sx[j, i], sy[j, i], sx[j + 1, i], sy[j + 1, i], sx[j + 1, i + 1], sy[j + 1, i + 1], sx[j, i + 1], sy[j, i + 1])   # 左上、左下、右下、右上
+            mesh.append(((xs[i], ys[j], xs[i + 1], ys[j + 1]), tuple(float(v) for v in quad)))
+    return img.transform((W, H), Image.MESH, mesh, Image.BICUBIC)
 
 
 def _affine(W, H, deg, scale):

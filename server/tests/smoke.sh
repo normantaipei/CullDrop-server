@@ -191,7 +191,7 @@ R=$(curl -s -X PUT -H "$T" -H 'Content-Type: application/json' -d '{"name":"W","
 WK=$(echo $R | j 'd["share_key"]')
 
 echo "— 版本：app 靠它知道伺服器要不要更新"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 9 "api level reported"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 10 "api level reported"
 
 echo "— 人物同步：名字 → 照片，帶版本寫入"
 FT=$B/api/manage/albums/cos_2026/face-tags; T2="Authorization: Bearer tok2"
@@ -228,7 +228,7 @@ F1=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA1; F2=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAA2
 fpost() { curl -s -o $TMP/fs.json -w '%{http_code}' -X POST -H "$1" -H 'Content-Type: application/json' -d "$2" $FS; }
 chk "$(curl -s -o /dev/null -w '%{http_code}' $FS)" 401 "face sync needs token"
 chk "$(curl -s -H "$T" $FS | j '(d["epoch"], d["seq"], d["more"], d["records"])')" "('', 0, False, [])" "empty at first"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 9 "api level 9 (reported)"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 10 "api level 10 (reported)"
 NOPE=$(printf 'f%.0s' {1..64})
 chk "$(fpost "$T" "{\"source\":\"one\",\"epoch\":\"\",\"people\":[{\"id\":\"$P1\",\"name\":\" Saki \",\"created\":1},{\"id\":\"bad\"}],\"scans\":[{\"photo\":\"$J2\",\"faces\":[{\"id\":\"$F1\",\"person\":\"$P1\",\"vector\":\"AAEC\",\"box\":[0.1,0.2,0.3,0.4]},{\"id\":\"$F2\",\"person\":\"nope\"}]},{\"photo\":\"$NOPE\",\"faces\":[]}]}")" 200 "first scan accepted"
 EPF=$(j 'd["epoch"]' < $TMP/fs.json)
@@ -356,7 +356,7 @@ R=$(curl -s -X PUT -H "$T" -H "Content-Type: application/octet-stream" -H "Conte
 chk "$(echo $R | j 'd["album"]')" "2026_11_15_殘星會" "chinese album name kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["tags"]')" "['人像', 'AI_VISION']" "chinese tags kept"
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["photos"][0]["creator"]')" "諾曼" "chinese creator kept"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 9 "api level 9"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 10 "api level 10"
 # 相簿清單每張帶進伺服器的時間（app「依上傳日期」排序用）：管理 API 和返圖頁的清單都有，是剛才的時間
 chk "$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'all(isinstance(p["uploaded_at"], float) and abs(p["uploaded_at"] - __import__("time").time()) < 600 for p in d["photos"])')" True "manage listing carries uploaded_at"
 chk "$(curl -s $B/api/share/$(curl -s -H "$T" $B/api/manage/albums/2026_11_15_殘星會 | j 'd["share_key"]') | j 'all(isinstance(p["uploaded_at"], float) for p in d["photos"])')" True "share listing carries uploaded_at"
@@ -696,6 +696,43 @@ for bc in '{"w":1.5,"h":1}' '{"x":0,"y":0,"w":0,"h":1}' '{"x":-0.2,"y":0,"w":0.5
 done
 chk "$(curl -s -H "$T" -H 'Accept-Language: ja' -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"w":2}}}' $DU | j 'd["detail"]')" "切り抜き範囲が正しくありません" "bad crop message is translated"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":1,"angle":2.5,"x":0.1,"y":0.1,"w":0.8,"h":0.8}}}' $DU)" 200 "a valid crop saves"
+for bc in '{"flipH":1}' '{"flipV":"yes"}' '{"distortion":"a"}' '{"distortion":150}' '{"distortion":true}'; do
+  chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "{\"recipe\":{\"crop\":$bc}}" $DU)" 400 "bad crop $bc → 400"
+done
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":1,"angle":-3,"x":0,"y":0,"w":1,"h":1,"flipH":true,"flipV":true,"distortion":37.5}}}' $DU)" 200 "a crop with flips and lens correction saves"
+GEO=$($PY - "$ROOT/server" 2>&1 <<'PYEOF'
+# 裁切的幾何：翻轉、鏡頭校正要和 app 的 DevelopGeometry 一樣（數字和 app 的 GeometryChecks.swift 是同一組）
+import sys
+from PIL import Image, ImageDraw
+sys.path.insert(0, sys.argv[1])
+from app import develop
+im = Image.new("RGB", (300, 200), (0, 255, 0))                      # 下半綠
+d = ImageDraw.Draw(im); d.rectangle((0, 0, 149, 99), fill=(255, 0, 0)); d.rectangle((150, 0, 299, 99), fill=(0, 0, 255))   # 左上紅、右上藍
+g = lambda crop: develop.geometry(im, crop)
+px = lambda img, u, v: img.getpixel((min(img.width - 1, int(u * img.width)), min(img.height - 1, int(v * img.height))))
+h = g({"flipH": True})
+assert h.size == (300, 200) and px(h, .1, .1) == (0, 0, 255) and px(h, .9, .1) == (255, 0, 0) and px(h, .5, .9) == (0, 255, 0), "flip horizontal"
+v = g({"flipV": True})
+assert px(v, .5, .1) == (0, 255, 0) and px(v, .1, .9) == (255, 0, 0) and px(v, .9, .9) == (0, 0, 255), "flip vertical"
+q = g({"quarter": 1, "flipH": True})                               # 翻的是轉完的畫面
+assert q.size == (200, 300) and px(q, .1, .1) == (255, 0, 0) and px(q, .9, .5) == (0, 255, 0), "turn then flip"
+for amount, x, y, sx, sy in [(60, 600, 0, 558.9519, 27.3654), (60, 300, 0, 300, 0), (-40, 450, 100, 444.4368, 103.7088), (-100, 600, 400, 600, 400), (100, 0, 200, 53.5959, 200)]:
+    a, b = develop.lens_source(x, y, 600, 400, amount)
+    assert abs(float(a) - sx) < 1e-3 and abs(float(b) - sy) < 1e-3, ("lens", amount, x, y, float(a), float(b))
+line = Image.new("RGB", (600, 400), (255, 255, 255)); ImageDraw.Draw(line).rectangle((0, 94, 599, 99), fill=(0, 0, 0))
+row = lambda img, x: next(y for y in range(img.height) if img.getpixel((x, y))[0] < 128)
+bent = develop.lens(line, -70)
+assert bent.size == (600, 400) and abs(row(bent, 300) - row(bent, 50)) > 4 and abs(row(bent, 120) - row(bent, 479)) <= 2, "a lens amount bends a straight line, symmetrically"
+assert develop.lens(line, 0) is line and develop.lens(line, 70).size == (600, 400), "no amount, same image; correction keeps the size"
+# 格子近似和逐像素算差不到一個像素
+ex, ey = develop.lens_source(123, 77, 600, 400, 70)
+chk = Image.new("RGB", (600, 400), (0, 0, 0)); ImageDraw.Draw(chk).ellipse((float(ex) - 6, float(ey) - 6, float(ex) + 6, float(ey) + 6), fill=(255, 255, 255))
+out = develop.lens(chk, 70)
+assert out.getpixel((123, 77))[0] > 200, ("mesh lands where the formula says", out.getpixel((123, 77)))
+print("geometry ok")
+PYEOF
+)
+chk "$GEO" "geometry ok" "flips and lens correction render like the app's DevelopGeometry"
 dv '{"commit":null}' $DU/restore > /dev/null
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/share/nokey/develop/$RP)" 404 "unknown share key → 404"
 chk "$(curl -s -H "$T" $DU | j 'd["commits"][0]["device"] != ""')" True "the commit records which device saved it"
@@ -852,7 +889,7 @@ BFX='(m.render_sweep(force=True), 0)[1]'; BF >/dev/null
 chk "$(ls $TMP/data/render/*/ | grep "_${FL}_" | grep -c '_app_o.jpg')" 1 "cleanup keeps it"
 dv '{"recipe":{"version":1,"source":"image","basic":{"exposure":0.1}}}' >/dev/null
 chk "$(curl -s $RR | j '(d["tag"][:1], d["state"])')" "('v', 'none')" "a new edit: the old finished photo no longer applies"
-chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 9 "server API 9"
+chk "$(curl -s -H "$T" $B/api/manage/me | j 'd["api"]')" 10 "server API 10"
 EJ=$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')
 chk "${#EJ}" 16 "export makes a job"
 chk "$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')" "$EJ" "the same photos + edits = the same job"

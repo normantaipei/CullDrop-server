@@ -104,7 +104,10 @@ UPLOAD_STALE_SEC = 6 * 3600   # 沒動靜的半成品上傳多久後清掉
 #       調色版的 "tag"、相簿清單的 "render_v" 這時是 "app"
 #   9 = 相簿清單的每張照片多 "uploaded_at"（這張 JPG 進伺服器的時間，epoch 秒）：app 的相簿「依上傳日期」排序用。
 #       舊版 app 不看這一欄，照舊能用
-SERVER_API = 9
+#  10 = 調色紀錄的裁切多了左右／上下翻轉（flipH、flipV）和鏡頭校正（distortion，−100..100）：伺服器算調色版時照著做，
+#       存檔時也檢查這幾欄。更舊的伺服器會略過這幾欄（網頁上的調色版沒有翻、沒有校正；app 傳上來的成品不受影響）。
+#       暈影多的範圍、羽化（vignetteRange、vignetteFeather）伺服器不用管：暈影本來就只在 app 做
+SERVER_API = 10
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 SLUG_RE = re.compile(r"^[\w.\-]{1,100}$")
