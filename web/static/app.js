@@ -44,13 +44,20 @@
   // 伺服器的調色版：GET 只查、POST 排隊。同時只算一張，所以要排隊等、每 1.5 秒問一次
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const renders = new Map();   // photo id → 最後一次查到的狀態
+  // 調色版做不出來的那張，ZIP 裡不會有 _edit.jpg：下載選單的個數要跟著少
+  const renderFailed = (p) => !!p.develop && renders.get(p.id)?.state === "failed";
+  function noteRender(p, s) {
+    const was = renderFailed(p);
+    renders.set(p.id, s);
+    if (was !== renderFailed(p) && album) renderMenu();
+  }
   async function renderStatus(p, queue) {
     const r = await fetch(`${api}/render/${p.id}`, queue ? { method: "POST" } : undefined);
     if (!r.ok) throw new Error(r.status);
     const s = await r.json();
     if (s.look) p.look = s.look;
     if (s.state === "done") { p.render_ready = true; if (s.tag) p.render_v = s.tag; }
-    renders.set(p.id, s);
+    noteRender(p, s);
     return s;
   }
   /** 排隊並等到做好或失敗；alive() 變 false 就不等了（回最後的狀態） */
@@ -442,7 +449,8 @@
   function renderMenu() {
     const raws = album.photos.filter(p => p.raw_name);
     // ZIP 裡修過的照片原圖和 _retouch.jpg 都有（伺服器 share_zip），張數和大小要算進去；修容版的大小用原圖估
-    const fixed = album.photos.filter(p => p.retouch || p.develop);
+    // 調色版做不出來的只有原圖（已經知道失敗的才扣：開過那張，或打包過一次）
+    const fixed = album.photos.filter(p => (p.retouch || p.develop) && !renderFailed(p));
     const jpgBytes = [...album.photos, ...fixed].reduce((s, p) => s + (p.bytes || 0), 0), rawBytes = raws.reduce((s, p) => s + (p.raw_bytes || 0), 0);
     const item = (label, fmt, n, bytes) => {
       const a = document.createElement("a");
@@ -517,8 +525,14 @@
       const link = document.createElement("a"); link.href = s.zip; link.setAttribute("download", "");
       const nodes = [];
       if (s.failed.length) {
+        for (const f of s.failed) {       // 記下來，下載選單的個數跟著扣
+          const p = album.photos.find(x => x.id === f.id);
+          if (p && p.develop) noteRender(p, { state: "failed", reason: f.reason, look: p.look });
+        }
         const span = document.createElement("span");
-        span.textContent = t("{n} 張調色版做不出來，ZIP 裡只有原檔：{names}", { n: s.failed.length, names: s.failed.map(f => f.filename).join(t("、")) });
+        const names = { n: s.failed.length, names: s.failed.map(f => f.filename).join(t("、")) };
+        // 有輸出設定時每張只有一個檔（原圖照設定裁、加框），不是「原檔」
+        span.textContent = isPlain(o) ? t("{n} 張調色版做不出來，ZIP 裡只有原檔：{names}", names) : t("{n} 張調色版做不出來，ZIP 裡這幾張沒有調色：{names}", names);
         nodes.push(span);
       }
       const again = link.cloneNode(); again.textContent = t("沒有開始下載？點這裡"); nodes.push(again);
@@ -572,5 +586,7 @@
   });
 
   fetch(api).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(a => { album = a; renderChips(); render(); renderMenu(); })
-    .catch(() => { main.innerHTML = `<div class="empty">${t("找不到這本相簿")}</div>`; });
+    .catch(() => {     // 頁面開著的時候連結被停掉：和 error.html 同一段話
+      main.innerHTML = `<div class="gone"><h1>${t("找不到這本相簿")}</h1><p>${t("這個連結不存在，或是已經停止分享。")}</p><p>${t("請確認網址有沒有貼完整，或請攝影師再傳一次連結。")}</p></div>`;
+    });
 })();
