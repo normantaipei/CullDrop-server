@@ -152,8 +152,8 @@
   async function fetchFiles(photos, onProgress, o = XP_DEFAULT, src = "edit") {
     const files = [];
     for (const p of photos) {
-      const f = await shapedFile(p, o, src);
-      const r = await fetch(f.url);
+      let f = await shapedFile(p, o, src), r = await fetch(f.url);
+      if (xpRejected(r, o)) { o = XP_DEFAULT; f = await shapedFile(p, o, src); r = await fetch(f.url); }
       if (!r.ok) throw new Error(r.status);
       files.push(new File([await r.blob()], f.name, { type: "image/jpeg" }));
       onProgress && onProgress(files.length);
@@ -187,8 +187,36 @@
   // 伺服器照設定做（/shaped/<key>/<id>），預覽是同一個網址加 preview=1。設定記在這台瀏覽器。
   const XP_KEY = "culldrop.export";
   const XP_DEFAULT = Object.freeze({ size: "original", aspect: "original", frame: "none", lens: true, date: true });
-  let xpOpts = (() => { try { return { ...XP_DEFAULT, ...JSON.parse(localStorage.getItem(XP_KEY) || "{}") }; } catch { return { ...XP_DEFAULT }; } })();
+  // 每一組能選的值（要和伺服器 /shaped、/export 認得的一樣；不認得的伺服器回 400）
+  const XP_CHOICES = { size: ["original", "fb"], aspect: ["original", "4x5", "1x1", "2x3", "9x16"], frame: ["none", "bar", "barDark", "gallery"] };
+  /** 存著的設定可能是舊版或壞掉的：不在選項裡的那一組換回預設 */
+  const xpClean = (raw) => {
+    const o = { ...XP_DEFAULT };
+    if (raw && typeof raw === "object") {
+      for (const k in XP_CHOICES) if (XP_CHOICES[k].includes(raw[k])) o[k] = raw[k];
+      for (const k of ["lens", "date"]) if (typeof raw[k] === "boolean") o[k] = raw[k];
+    }
+    return o;
+  };
+  let xpOpts = (() => {
+    let text = null, raw = null;
+    try { text = localStorage.getItem(XP_KEY); raw = JSON.parse(text || "null"); } catch {}
+    const o = xpClean(raw);
+    // 有換掉東西就寫回去，下次不用再修一次
+    try { if (text != null && text !== JSON.stringify(o)) localStorage.setItem(XP_KEY, JSON.stringify(o)); } catch {}
+    return o;
+  })();
   const isPlain = (o) => o.size === "original" && o.aspect === "original" && o.frame === "none";
+  /** 伺服器不認得送出去的設定（400，例如頁面比伺服器新）：存著的清掉、回到預設，呼叫的人用預設再送一次 */
+  let xpWasReset = false;
+  const xpResetNote = () => { const s = document.createElement("span"); s.textContent = t("這組輸出設定現在用不了，已改用預設值。"); return s; };
+  function xpRejected(r, o) {
+    if (r.status !== 400 || isPlain(o)) return false;
+    xpOpts = { ...XP_DEFAULT }; xpWasReset = true;
+    try { localStorage.removeItem(XP_KEY); } catch {}
+    showNotice([xpResetNote()]);
+    return true;
+  }
   const shapeQuery = (o) => `size=${o.size}&aspect=${o.aspect}&frame=${o.frame}&lens=${o.lens ? 1 : 0}&date=${o.date ? 1 : 0}`;
   const shapedUrl = (p, src, o, preview) => `/shaped/${key}/${p.id}?src=${src}&${shapeQuery(o)}${preview ? "&preview=1" : ""}`;
   const isEdited = (p) => !!(p.retouch || p.develop);
@@ -243,7 +271,7 @@
     return d;
   }
   function xpSet(patch) {
-    xpOpts = { ...xpOpts, ...patch };
+    xpOpts = { ...xpOpts, ...patch }; xpWasReset = false;
     try { localStorage.setItem(XP_KEY, JSON.stringify(xpOpts)); } catch {}
     xpControlsRender(); xpPreview(250);
   }
@@ -275,6 +303,7 @@
       nodes.push(tg);
     }
     const notes = [];
+    if (xpWasReset) notes.push(t("這組輸出設定現在用不了，已改用預設值。"));
     if (o.size === "fb") notes.push(t("FB 優化輸出：整張（含邊框）長邊 2048，上傳 Facebook 不會再被縮小。"));
     if (c.photos.length > 1) notes.push(t("共 {n} 張，每張都套同一組設定；比例從每張的正中間裁。", { n: c.photos.length }));
     if (c.photos.length > 1 && c.src === "edit" && c.photos.some(isEdited) && !c.photos.every(isEdited)) notes.push(t("「編輯後」：沒編輯過的照片用原圖。"));
@@ -289,7 +318,8 @@
     const seq = ++xpSeq;
     xpTimer = setTimeout(async () => {
       const c = xpCtx; if (!c) return;
-      const p = c.photos[0], o = { ...xpOpts }, alive = () => seq === xpSeq;
+      const p = c.photos[0], alive = () => seq === xpSeq;
+      let o = { ...xpOpts };
       xpWait.hidden = false; xpWait.textContent = t("預覽產生中…");
       try {
         if (c.src === "edit" && p.develop && !hasLook(p)) {
@@ -297,7 +327,10 @@
           await ensureRender(p, null, alive);
           if (!alive()) return;
         }
-        const r = await fetch(shapedUrl(p, c.src, o, true));
+        let r = await fetch(shapedUrl(p, c.src, o, true));
+        if (!alive()) return;
+        // 伺服器不認得這組設定：面板換回預設、用預設再出一次預覽
+        if (xpRejected(r, o)) { o = { ...xpOpts }; xpControlsRender(); r = await fetch(shapedUrl(p, c.src, o, true)); }
         if (!r.ok) throw new Error(r.status);
         const blob = await r.blob();
         if (!alive()) return;
@@ -500,7 +533,10 @@
     notice.hidden = true; dlCancel.hidden = false; dlAll.textContent = t("準備打包…");
     try {
       // 有選輸出設定：每張只放一個檔（編輯後或原圖），照設定裁、加框、縮
-      let r = await fetch(`${api}/export?min_stars=0${isPlain(o) ? "" : `&src=${src}&${shapeQuery(o)}`}`, { method: "POST" });
+      const post = (o) => fetch(`${api}/export?min_stars=0${isPlain(o) ? "" : `&src=${src}&${shapeQuery(o)}`}`, { method: "POST" });
+      let r = await post(o);
+      const reset = xpRejected(r, o);   // 伺服器不認得這組設定：用預設再送一次，不讓人卡在「再試一次」
+      if (reset) { o = XP_DEFAULT; r = await post(o); }   // 後面的提示也照實際送出去的設定寫
       if (!r.ok) throw new Error(r.status);
       let s = await r.json();
       while (s.state !== "done") {
@@ -521,6 +557,7 @@
         span.textContent = t("{n} 張調色版做不出來，ZIP 裡只有原檔：{names}", { n: s.failed.length, names: s.failed.map(f => f.filename).join(t("、")) });
         nodes.push(span);
       }
+      if (reset) nodes.unshift(xpResetNote());
       const again = link.cloneNode(); again.textContent = t("沒有開始下載？點這裡"); nodes.push(again);
       showNotice(nodes);
       document.body.append(link); link.click(); link.remove();
