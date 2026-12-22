@@ -30,6 +30,7 @@ import fcntl
 import hashlib
 import hmac
 import html
+import inspect
 import ipaddress
 import json
 import math
@@ -51,6 +52,7 @@ from urllib.parse import unquote
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 from pydantic import BaseModel
@@ -842,6 +844,25 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="Culldrop Server", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+class TokenFirstRoute(APIRoute):
+    """要 token 的端點（參數裡有 authorization 的）先驗 token，才輪到 FastAPI 檢查 body／query 的格式。
+    不然沒帶 token 又沒帶內容會先回 422，等於告訴沒登入的人這個端點要哪些欄位。"""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+        if "authorization" not in inspect.signature(self.endpoint).parameters:
+            return handler
+
+        async def token_first(request: Request):
+            require_device(request, request.headers.get("authorization"))
+            return await handler(request)
+
+        return token_first
+
+
+app.router.route_class = TokenFirstRoute
 
 
 def request_lang(request: Request) -> str:
@@ -2385,7 +2406,7 @@ def export_start(key: str, min_stars: int = 0, src: str = "edit", size: str = "o
                  frame: str = "none", lens: str = "1", date: str = "1"):
     """開打包工作（JPG：原圖＋調色版 _edit.jpg／只有修容的 _retouch.jpg）。同樣的照片和版本拿到同一個 job。
     有給輸出設定（size／aspect／frame，見 shape.py）：每張只放一個檔，照設定裁、加框、縮（src=edit 用編輯後的、orig 用原圖）"""
-    opts = shaping.Options.parse(size, aspect, frame, lens, date)
+    opts = shape_params(src, size, aspect, frame, lens, date)
     orig_only = src == "orig" and not opts.plain
     with db() as con:
         a, visible, _ = share_view(con, key)
@@ -2466,6 +2487,16 @@ SHAPE_WORKERS = max(1, int(os.environ.get("CULLDROP_SHAPE_WORKERS", "1")))   # �
 SHAPE_SLOTS = threading.BoundedSemaphore(2)    # FB 優化輸出、預覽（約 150 MB 以下）：每個 worker 同時兩張
 SHAPED_KEEP_HOURS = 72
 SHAPE_PREVIEW_EDGE = 1000
+
+
+def shape_params(src: str, size: str, aspect: str, frame: str, lens: str, date: str) -> shaping.Options:
+    """網址上的輸出設定。寫錯的（size=xx）回 400：當成預設的話，對方以為拿到縮過的，其實是原尺寸"""
+    if src not in ("edit", "orig"):
+        raise HTTPException(400, "輸出設定不正確（src）")
+    try:
+        return shaping.Options.parse(size, aspect, frame, lens, date, strict=True)
+    except ValueError as e:
+        raise HTTPException(400, f"輸出設定不正確（{e}）")
 
 
 def _shape_opts(q: Optional[str]) -> Optional[shaping.Options]:
@@ -2570,7 +2601,7 @@ def shaped_media(key: str, photo_id: str, src: str = "edit", size: str = "origin
     preview=1：設定畫面的預覽（小圖、不留快取）"""
     if not SHA_RE.match(photo_id):
         raise HTTPException(404)
-    opts = shaping.Options.parse(size, aspect, frame, lens, date)
+    opts = shape_params(src, size, aspect, frame, lens, date)
     with db() as con:
         a, visible, _ = share_view(con, key)
         r = con.execute("SELECT filename FROM photos WHERE album_id=? AND photo_id=?", (a["id"], photo_id)).fetchone()

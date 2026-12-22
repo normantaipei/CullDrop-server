@@ -46,13 +46,16 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 打包也可以帶輸出設定（見下一節）：`POST /api/share/{key}/export?min_stars=0&src=edit&size=fb&aspect=4x5&frame=bar`。
 有設定時 zip 裡每張只放一個 `<原檔名>_edit.jpg`（`src=edit`：調色版 → 修容版 → 原圖；`src=orig`：原圖），照設定裁、加框、縮。設定不同就是不同的 `job`。
+設定的值寫錯（不在下一節列的值裡）→ 400「輸出設定不正確（<參數名>）」，不會開始打包。
 
 ## 下載前的輸出設定（裁切比例、相機資訊邊框、FB 優化輸出）
 
 返圖頁按下載、「存到照片」、「全部 JPG」都先開設定面板，和 app 的「輸出」同一套規則（`server/app/shape.py`，對照 app 的 `ShareSize.swift`、`PhotoFrame.swift`）：裁比例 → 加邊框 → 縮尺寸。
 
 `GET|HEAD /shaped/{key}/{photo_id}?src=edit|orig&size=original|fb&aspect=original|4x5|1x1|2x3|9x16&frame=none|bar|barDark|gallery&lens=1&date=1`
-- 照設定做好的 JPG（q95，帶原圖的 EXIF、方向改成 1），檔名 `<原檔名>_edit.jpg`。設定什麼都沒動就直接給那張原檔（原本的檔名）。不認得的值當預設。
+- 照設定做好的 JPG（q95，帶原圖的 EXIF、方向改成 1），檔名 `<原檔名>_edit.jpg`。設定什麼都沒動就直接給那張原檔（原本的檔名）。
+- 參數可以不帶（= 預設）；帶了但不是上面列的值（例 `size=xx`、`aspect=3x2`、`frame=red`、`src=raw`，`lens` `date` 只收 `0 1 false true`）→ 400「輸出設定不正確（<參數名>）」（三語）。
+  2026-12-22 以前是當成預設、回 200 和原尺寸，寫錯了看不出來。返圖頁送的值都在清單裡；app 不用這個端點。
 - `size=fb`：整張（含邊框）長邊 2048（2026-12 實測 FB 網頁版長邊超過 2048 會被縮回 2048、2048 以下只重壓）。只用 JPEG 縮小解碼解到夠用的大小（多留 25%），61MP 約 0.2 秒、峰值約 150 MB。
 - `aspect`：照片直的用直的比例、橫的用橫的，從正中間裁。`frame`：白色／黑色資訊列（短邊 12%）、白框（四邊 4.5%、底 17%），字是原圖 EXIF 的機型、焦距、光圈、快門、ISO、鏡頭、日期。字型用 DejaVu（`fonts-dejavu-core`，安裝腳本和 Docker 會裝）；找不到就用 Pillow 內建的。
 - `src=edit` 而調色版還沒做好 → 409「調色版還沒做好」（頁面先走 `/render` 等它做好）。
@@ -104,6 +107,17 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 `server/tests/develop_deltae_real.py`：真實照片版。照片不進 repo（公開），放 `server/tests/real/`（已 gitignore）或 `CULLDROP_REAL_DELTAE` 指的資料夾，每組 `<名>.jpg`、`<名>.recipe.json`、`<名>.app.jpg`。沒有就略過，有就 smoke 一起檢查。
 
 管線 v2（2026-12-19）：自然飽和度改成照 app 的 CIVibrance 實測擬合（灰點用 RGB 平均、依色相加權，膚色少加、藍綠多加）；色溫色調重新擬合（`TINT_SCALE` 3.6、暖色溫補洋紅 `WARM_TINT`）。
+
+管線 v3（2026-12-22）：真實照片有一張平均 ΔE 2.145 過不了，追到兩個地方和 app 不一樣：
+- 自然飽和度：用色塊圖（每個頻道 17 階、4913 色）把 app 的 CIVibrance 量出來重做（`develop.vibrance`）。
+  加的時候是「離灰的比例」s（0 = 灰、1 = 有頻道碰到 0 或 1）照 `1 − s' = (1 − s)^p` 走，p 只看強度和色相（膚色 3–42° 幾乎不動）；
+  v2 是整張同一個倍率，接近灰的顏色加太少、已經很鮮豔的加太多。減的時候是線性的，膚色少減。
+  沒照做的角落：減的時候很純的紅色 app 不保護；洋紅那一側（327–357°）的過渡是概略的。
+- 亮部／陰影的遮罩：app 是亮度取 gamma 1/2.2、模糊半徑 = 圖寬 × 0.006（`DevelopPipeline.luma`）；
+  伺服器原本用 sRGB 曲線、半徑 = 短邊 × 0.02，遮罩太糊，邊緣的亮部／陰影會差一截。改成和 app 一樣（`ZONE_BLUR`）。
+
+三張真實照片（平均／縮 ¼ 後 p99）：2.145／3.627 → 1.776／3.540、1.566／3.929 → 1.187／2.773、1.224／3.268 → 1.207／3.053。
+`VERSION` 2 → 3：部署後伺服器自己算的調色版會整批重算（背景補算會慢慢補；app 傳上來的成品不受影響）。
 
 ## 存檔驗證
 
