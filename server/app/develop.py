@@ -284,6 +284,20 @@ def crop_ok(crop) -> bool:
     return abs(vals["angle"]) <= 45 + e and x >= -e and y >= -e and w > e and h > e and x + w <= 1 + e and y + h <= 1 + e
 
 
+def crop_same(a, b) -> bool:
+    """兩個 DevelopCrop 是不是同一個（沒寫的欄位用預設值補、數字容許一點浮點誤差；aspect 只是 app 的介面狀態，不比）。
+    存檔時用來認「這個超出範圍的裁切是以前就存著的，使用者沒動它」。"""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    for k, d in (("quarter", 0), ("angle", 0), ("x", 0), ("y", 0), ("w", 1), ("h", 1)):
+        va, vb = a.get(k, d), b.get(k, d)
+        va, vb = (d if va is None else va), (d if vb is None else vb)
+        num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        if not (num(va) and num(vb) and abs(va - vb) <= 1e-6) and va != vb:
+            return False
+    return True
+
+
 def geometry(img: Image.Image, crop: dict | None) -> Image.Image:
     """DevelopCrop：先順時針轉 quarter×90°，再拉直 angle 度（放大填滿畫框），最後裁 x/y/w/h（畫框比例、y 由上往下）"""
     if not crop:

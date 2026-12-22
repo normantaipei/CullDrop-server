@@ -698,6 +698,23 @@ done
 chk "$(curl -s -H "$T" -H 'Accept-Language: ja' -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"w":2}}}' $DU | j 'd["detail"]')" "切り抜き範囲が正しくありません" "bad crop message is translated"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":1,"angle":2.5,"x":0.1,"y":0.1,"w":0.8,"h":0.8}}}' $DU)" 200 "a valid crop saves"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"crop":{"quarter":3,"angle":-45,"x":0,"y":0,"w":1,"h":1}}}' $DU)" 200 "crop at the app's limits (quarter 3, angle -45) saves"
+# 舊資料：角度／quarter 的範圍是後來才檢查的，以前存進來的紀錄可能超出範圍。直接寫一筆進資料庫當作舊紀錄
+$PY -c "
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1])
+a, s = c.execute('SELECT album_id, MAX(seq) FROM develop_commits WHERE photo_id=?', (sys.argv[2],)).fetchone()
+c.execute('INSERT INTO develop_commits (id, album_id, photo_id, seq, device, kind, ref, recipe, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+          ('01d01d01d01d', a, sys.argv[2], s + 1, 'old-app', 'edit', None, sys.argv[3], time.time()))
+c.commit()" "$TMP/data/culldrop.db" "$RP" '{"basic":{"exposure":0.15},"crop":{"angle":60,"quarter":5},"version":1}'
+dc() { curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "{\"recipe\":{\"version\":1,\"basic\":{\"exposure\":$1},\"crop\":$2}}" $DU; }
+chk "$(curl -s -H "$T" $DU | j '(d["commits"][0]["id"], d["commits"][0]["recipe"]["crop"])')" "('01d01d01d01d', {'angle': 60, 'quarter': 5})" "an old out-of-range crop still reads back"
+chk "$(dc 0.4 '{"angle":60,"quarter":5}')" 200 "…and saving another value with that old crop untouched goes through"
+chk "$(dc 0.5 '{"quarter":5,"angle":60.0,"x":0,"y":0,"w":1,"h":1}')" 200 "…also when the app fills in the default fields"
+chk "$(dc 0.6 '{"angle":61,"quarter":5}')" 400 "…but a different out-of-range crop is still refused"
+chk "$(dc 0.6 '{"angle":60,"quarter":6}')" 400 "…(quarter changed too)"
+chk "$(dc 0.6 '{"angle":10,"quarter":1}')" 200 "…and moving back into range saves"
+chk "$(dc 0.7 '{"angle":60,"quarter":5}')" 200 "…the old crop stays usable while it is in this photo's history"
+chk "$(dv '{"commit":"01d01d01d01d"}' $DU/restore | j 'd["commits"][0]["recipe"]["crop"]')" "{'angle': 60, 'quarter': 5}" "…and the old commit can be restored"
 dv '{"commit":null}' $DU/restore > /dev/null
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/share/nokey/develop/$RP)" 404 "unknown share key → 404"
 chk "$(curl -s -H "$T" $DU | j 'd["commits"][0]["device"] != ""')" True "the commit records which device saved it"
@@ -1012,6 +1029,20 @@ chk "$(curl -s -X PATCH -H "$T" -H 'Content-Type: application/json' -d '{"notes"
 chk "$(curl -s -X PATCH -H "$T" -H 'Content-Type: application/json' -d '{"shoot_date":""}' $B/api/manage/albums/qa_gap | j 'd["shoot_date"]')" None "empty shoot_date clears it"
 chk "$(pa '{"title":""}')" 400 "patch empty title → 400"
 chk "$(pa '{"title":"   "}')" 400 "patch blank title → 400"
+chk "$(pa '{"title":"​"}')" 400 "patch zero-width-only title → 400"
+chk "$(pa '{"title":"​ ﻿⁠　‍ㅤ"}')" 400 "patch title of mixed invisible characters → 400"
+chk "$(curl -s -X PATCH -H "$T" -H 'Content-Type: application/json' -d '{"title":"a‍b ❤️"}' $B/api/manage/albums/qa_gap | j 'len(d["title"])')" 6 "invisible characters inside a real title are kept"
+# 建相簿和改相簿同一套規則
+ca() { curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "$1" $B/api/${2:-manage/albums}; }
+for bt in '' '   ' '​' '​﻿ '; do
+  chk "$(ca "{\"slug\":\"qa_blank\",\"title\":\"$bt\"}")" 400 "create album with blank title '$bt' → 400"
+  chk "$(ca "{\"slug\":\"qa_blank\",\"title\":\"$bt\"}" albums)" 400 "…same on the legacy path"
+done
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/manage/albums/qa_blank)" 404 "…and the album was not created"
+chk "$(curl -s -H "$T" -H 'Accept-Language: en' -H 'Content-Type: application/json' -d '{"slug":"qa_blank","title":"​"}' $B/api/manage/albums | j 'd["detail"]')" "The album title can't be empty" "…translated (en)"
+chk "$(ca "{\"slug\":\"qa_long\",\"title\":\"$(printf 'a%.0s' $(seq 201))\"}")" 400 "create album with a title over 200 chars → 400"
+chk "$(curl -s -H "$T" -H 'Content-Type: application/json' -d '{"slug":"qa_nodate","shoot_date":""}' $B/api/manage/albums | j '(d["title"], d["shoot_date"])')" "('qa_nodate', None)" "create with empty shoot_date stores no date (not an empty string); no title = the slug"
+chk "$(curl -s -H "$T" -H 'Content-Type: application/json' -d '{"slug":"qa_nodate","title":"  Real  ","shoot_date":"2026-12-22"}' $B/api/manage/albums | j '(d["title"], d["shoot_date"])')" "('  Real  ', '2026-12-22')" "a real title and date save as sent"
 chk "$(pa "{\"title\":\"$(printf 'a%.0s' $(seq 201))\"}")" 400 "patch title over 200 chars → 400"
 chk "$(pa "{\"title\":\"$(printf 'a%.0s' $(seq 200))\"}")" 200 "200-char title is fine"
 $PY -c "

@@ -42,6 +42,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import unicodedata
 import urllib.request
 import zipfile
 from contextlib import asynccontextmanager, contextmanager
@@ -1280,9 +1281,20 @@ def manage_albums(request: Request, authorization: Optional[str] = Header(None))
 TITLE_MAX, NOTES_MAX = 200, 10000
 
 
-def _check_album_fields(body, patch: bool):
-    """標題、拍攝日、備註會出現在公開的返圖頁和連結預覽，存之前先擋掉不合理的值。
-    shoot_date 只收 YYYY-MM-DD（真的有這一天）；空字串 = 清掉日期。"""
+# 看不見、但 Unicode 沒把它歸在空白或格式字元的：韓文填充字、點字空白、組合用連接符、異體字選擇符
+_INVISIBLE = set("\u115f\u1160\u3164\uffa0\u2800\u034f") | {chr(c) for c in range(0xFE00, 0xFE10)}
+
+
+def _blank(s: str) -> bool:
+    """整串都是看不見的字：空白、控制字元、零寬／格式字元（U+200B、U+FEFF…）。標題只有這些等於沒填。"""
+    return all(ch.isspace() or ch in _INVISIBLE or unicodedata.category(ch) in ("Cc", "Cf", "Zs", "Zl", "Zp") for ch in s)
+
+
+def _check_album_fields(body):
+    """建相簿和改相簿共用的檢查：標題、拍攝日、備註會出現在公開的返圖頁和連結預覽，存之前先擋掉不合理的值。
+    - 標題：有給就不能是空的（全空白、只有零寬字元也算空的），最多 TITLE_MAX 字
+    - 拍攝日：只收 YYYY-MM-DD（真的有這一天）；空字串 = 沒有日期，存 NULL
+    - 備註：最多 NOTES_MAX 字"""
     d = body.shoot_date
     if d:
         try:
@@ -1292,7 +1304,7 @@ def _check_album_fields(body, patch: bool):
         if not ok:
             raise HTTPException(400, "拍攝日期格式要是 YYYY-MM-DD")
     if body.title is not None:
-        if patch and not body.title.strip():
+        if _blank(body.title):
             raise HTTPException(400, "相簿標題不能是空的")
         if len(body.title) > TITLE_MAX:
             raise HTTPException(400, f"相簿標題太長（最多 {TITLE_MAX} 字）")
@@ -1304,9 +1316,9 @@ def _create_album(body: AlbumIn, request: Request, authorization: Optional[str])
     require_device(request, authorization)
     if not SLUG_RE.match(body.slug):
         raise HTTPException(400, "相簿名稱只能用文字、數字、. _ -")
-    _check_album_fields(body, patch=False)
+    _check_album_fields(body)
     with db() as con:
-        a = ensure_album(con, body.slug, body.title, body.shoot_date)
+        a = ensure_album(con, body.slug, body.title, body.shoot_date or None)
         if body.notes is not None:
             con.execute("UPDATE albums SET notes=? WHERE id=?", (body.notes, a["id"]))
             a = album_by_slug(con, body.slug)
@@ -1349,7 +1361,7 @@ def manage_album(slug: str, request: Request, authorization: Optional[str] = Hea
 @app.patch("/api/manage/albums/{slug}")
 def manage_patch_album(slug: str, body: AlbumPatch, request: Request, authorization: Optional[str] = Header(None)):
     require_device(request, authorization)
-    _check_album_fields(body, patch=True)
+    _check_album_fields(body)
     with db() as con:
         a = album_by_slug(con, slug)
         con.execute("UPDATE albums SET title=COALESCE(?, title), shoot_date=COALESCE(?, shoot_date), notes=COALESCE(?, notes), updated_at=? WHERE id=?",
@@ -3328,6 +3340,22 @@ def develop_add(con, album_id: int, photo_id: str, device: str, kind: str, ref, 
     return True
 
 
+def _crop_on_file(con, album_id: int, photo_id: str, crop) -> bool:
+    """這個裁切是不是這張照片的紀錄裡本來就有的。
+    旋轉角度和 quarter 的範圍是後來才檢查的，之前存進來的紀錄可能超出範圍；它讀得到、算得出圖，
+    使用者只改別的值（例如曝光）再存時，不能因為那個沒動過的舊裁切存不了。新送來的超出範圍裁切照樣擋。"""
+    if not isinstance(crop, dict):
+        return False
+    for r in con.execute("SELECT recipe FROM develop_commits WHERE album_id=? AND photo_id=?", (album_id, photo_id)):
+        try:
+            old = json.loads(r["recipe"])
+        except ValueError:
+            continue
+        if isinstance(old, dict) and dev_render.crop_same(old.get("crop"), crop):
+            return True
+    return False
+
+
 async def develop_body(request: Request) -> dict:
     declared = request.headers.get("content-length", "")
     if declared.isdigit() and int(declared) > DEVELOP_MAX_BODY:
@@ -3363,10 +3391,11 @@ async def develop_save(key: str, photo_id: str, request: Request, authorization:
     recipe = body.get("recipe")
     if not isinstance(recipe, dict):
         raise HTTPException(400, "調色資料格式錯誤")
-    if not dev_render.crop_ok(recipe.get("crop")):
-        raise HTTPException(400, "裁切範圍不正確")
+    crop = recipe.get("crop")
     with db() as con:
         a = develop_photo(con, key, photo_id)
+        if not dev_render.crop_ok(crop) and not _crop_on_file(con, a["id"], photo_id, crop):
+            raise HTTPException(400, "裁切範圍不正確")
         develop_add(con, a["id"], photo_id, device, "edit", None, recipe)
         return develop_json(con, a["id"], photo_id)
 
