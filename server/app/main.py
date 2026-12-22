@@ -1971,10 +1971,12 @@ def _file_state(done: Path, base: Path):
     if done.exists():
         return "done", None
     err = _sib(base, ".err")
-    if err.exists():
+    try:
         if time.time() - err.stat().st_mtime < RENDER_ERR_HOURS * 3600:
             return "failed", err.read_text().strip() or "render_failed"
         _unlink(err)
+    except OSError:      # 沒有 .err；或剛看到就被重試的工作刪掉了（以前先 exists 再讀，中間被刪會變成 500）
+        pass
     lock = _sib(base, ".lock")
     if lock.exists():
         try:
@@ -2249,7 +2251,7 @@ def render_infos(con, album_id: int) -> dict:
     for photo_id, dev in heads.items():
         row = con.execute("SELECT recipe, created_at FROM develop_commits WHERE album_id=? AND id=?", (album_id, dev)).fetchone()
         rt = rheads.get(photo_id)
-        out[photo_id] = {"develop": dev, "recipe": json.loads(row["recipe"]), "retouch": rt[0] if rt else None,
+        out[photo_id] = {"develop": dev, "recipe": recipe_load(row["recipe"]), "retouch": rt[0] if rt else None,
                          "retouch_state": rt[1] if rt else None, "look": look_id(dev, rt[0] if rt else ""), "at": row["created_at"]}
     return out
 
@@ -3300,17 +3302,24 @@ def develop_photo(con, key: str, photo_id: str):
     return a
 
 
+def recipe_load(text: str) -> dict:
+    """讀一筆存著的配方。存檔時的型別檢查是後來才加的，以前手寫的請求存得進型別不對的東西
+    （basic 是陣列、數字是 Infinity…），拿去算圖或回 JSON 會整個請求 500。
+    這裡把型別不對的段落丟掉、剩下的照常用（資料庫裡那一筆不動）；整份都讀不出來就當成空的配方。"""
+    try:
+        return dev_render.recipe_check(json.loads(text))[0]
+    except (ValueError, RecursionError):
+        return {}
+
+
 def develop_heads(con, album_id: int) -> dict:
-    """這本相簿裡現在有調色的照片 → 最新那一筆的 id（最新那一筆是空的配方就不算：還原成原圖了）。"""
+    """這本相簿裡現在有調色的照片 → 最新那一筆的 id（最新那一筆是空的配方就不算：還原成原圖了；
+    型別不對的段落丟掉之後什麼都不剩的也不算）。"""
     rows = con.execute("SELECT d.id, d.photo_id, d.recipe FROM develop_commits d JOIN (SELECT photo_id, MAX(seq) AS m FROM develop_commits "
                        "WHERE album_id=? GROUP BY photo_id) x ON d.photo_id=x.photo_id AND d.seq=x.m WHERE d.album_id=?", (album_id, album_id))
     out = {}
     for r in rows:
-        try:
-            recipe = json.loads(r["recipe"])
-        except ValueError:
-            continue
-        if isinstance(recipe, dict) and any(k not in ("version", "source") for k in recipe):
+        if any(k not in ("version", "source") for k in recipe_load(r["recipe"])):
             out[r["photo_id"]] = r["id"]
     return out
 
@@ -3323,7 +3332,7 @@ def develop_json(con, album_id: int, photo_id: str) -> dict:
     rows = con.execute("SELECT id, kind, ref, recipe, device, created_at FROM develop_commits WHERE album_id=? AND photo_id=? ORDER BY seq DESC",
                        (album_id, photo_id)).fetchall()
     return {"commits": [{"id": r["id"], "at": r["created_at"], "kind": r["kind"], "ref": r["ref"], "device": r["device"],
-                         "recipe": json.loads(r["recipe"])} for r in rows]}
+                         "recipe": recipe_load(r["recipe"])} for r in rows]}
 
 
 def develop_add(con, album_id: int, photo_id: str, device: str, kind: str, ref, recipe: dict) -> bool:
@@ -3349,7 +3358,7 @@ def _crop_on_file(con, album_id: int, photo_id: str, crop) -> bool:
     for r in con.execute("SELECT recipe FROM develop_commits WHERE album_id=? AND photo_id=?", (album_id, photo_id)):
         try:
             old = json.loads(r["recipe"])
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(old, dict) and dev_render.crop_same(old.get("crop"), crop):
             return True
@@ -3367,7 +3376,7 @@ async def develop_body(request: Request) -> dict:
             raise HTTPException(413, "資料太大")
     try:
         body = json.loads(bytes(buf) or b"{}")
-    except ValueError:
+    except (ValueError, RecursionError):      # RecursionError：括號疊了上千層
         raise HTTPException(400, "調色資料格式錯誤")
     if not isinstance(body, dict):
         raise HTTPException(400, "調色資料格式錯誤")
@@ -3396,6 +3405,9 @@ async def develop_save(key: str, photo_id: str, request: Request, authorization:
         a = develop_photo(con, key, photo_id)
         if not dev_render.crop_ok(crop) and not _crop_on_file(con, a["id"], photo_id, crop):
             raise HTTPException(400, "裁切範圍不正確")
+        bad = dev_render.recipe_check(recipe)[1]     # 每一段的型別：不對的現在就擋，不要等到算圖才失敗
+        if bad:      # 訊息帶第一個不對的段落名稱；名稱本身怪怪的（空白、換行、很長）就不照抄回去
+            raise HTTPException(400, f"調色資料格式錯誤（{bad[0] if re.fullmatch(r'[A-Za-z0-9_.-]{1,40}', bad[0]) else 'recipe'}）")
         develop_add(con, a["id"], photo_id, device, "edit", None, recipe)
         return develop_json(con, a["id"], photo_id)
 
@@ -3413,7 +3425,7 @@ async def develop_restore(key: str, photo_id: str, request: Request, authorizati
             row = con.execute("SELECT recipe FROM develop_commits WHERE id=? AND album_id=? AND photo_id=?", (commit, a["id"], photo_id)).fetchone()
             if not row:
                 raise HTTPException(404, "找不到這筆調色紀錄")
-            recipe = json.loads(row["recipe"])
+            recipe = recipe_load(row["recipe"])      # 還原到以前存的壞紀錄：新的這一筆只留型別對的段落
         develop_add(con, a["id"], photo_id, device, "restore", commit, recipe)
         return develop_json(con, a["id"], photo_id)
 

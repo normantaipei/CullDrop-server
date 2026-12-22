@@ -99,6 +99,7 @@ _MESSAGES = [
     ("名字要 1～24 個字", "The name must be 1 to 24 characters", "名前は 1〜24 文字で入力してください"),
     ("存得太頻繁，等一下再試", "Saving too often. Try again in a moment.", "保存の頻度が高すぎます。少し待ってからお試しください"),
     ("資料太大", "The data is too large", "データが大きすぎます"),
+    ("調色資料格式錯誤（{}）", "Invalid color edit data ({0})", "カラー編集データの形式が正しくありません({0})"),
     ("這張臉剛被別人改過", "Someone else just changed this face", "この顔はほかの人が変更したばかりです"),
     ("特徵點資料要是「臉 id → 座標」的物件", "Landmarks must be an object of face id → points", "特徴点データは「顔 ID → 座標」のオブジェクトにしてください"),
     ("一次最多 {} 張臉的特徵點", "Landmarks for up to {} faces at a time", "特徴点は一度に {} 人分までです"),

@@ -254,11 +254,82 @@ def analyze(recipe: dict, matched: bool = False) -> dict:
 
 def effective(recipe: dict) -> dict:
     """真正要套的參數：RAW 來的紀錄拿掉色溫/色調（JPG 已經是相機白平衡）"""
-    b = dict(recipe.get("basic", {}) or {})
+    b = {k: v for k, v in (recipe.get("basic", {}) or {}).items() if not k.startswith("_")}   # 底線開頭是算圖內部用的（_matrix、_curve），不收外面送來的
     if is_raw(recipe):
         b.pop("temperature", None)
         b.pop("tint", None)
     return b
+
+
+# ---------- 配方的型別：存檔時檢查、讀存著的紀錄時清理 ----------
+
+RECIPE_DEPTH = 32        # 配方最多疊幾層（遮罩的筆畫大約 6 層）
+RECIPE_NUMBER = 1e6      # 滑桿、曲線、裁切的數字絕對值上限（色溫最大也才幾萬；擋 1e400 和幾百位數的整數）
+
+
+def _num(v) -> bool:
+    """有限的數字（布林不算）"""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v) and abs(v) <= RECIPE_NUMBER
+    except OverflowError:      # 幾百位數的整數轉不成浮點數
+        return False
+
+
+def _plain(v) -> bool:
+    """回得出 JSON 的值：裡面沒有 NaN / Infinity（Python 的 json.loads 收 NaN，也會把 1e400 讀成無限大）、沒有疊太深"""
+    if not isinstance(v, (dict, list)):
+        return not isinstance(v, float) or math.isfinite(v)
+    stack = [(v, 0)]
+    while stack:
+        x, depth = stack.pop()
+        if depth >= RECIPE_DEPTH:
+            return False
+        for y in (x.values() if isinstance(x, dict) else x):      # 每次讀相簿清單都會走過每張照片的配方（遮罩的筆畫點很多），葉子不進堆疊
+            if isinstance(y, float):
+                if not math.isfinite(y):
+                    return False
+            elif isinstance(y, (dict, list)):
+                stack.append((y, depth + 1))
+    return True
+
+
+def _section_ok(key: str, v) -> bool:
+    """配方的一段型別對不對（照 app 的 DevelopRecipe）。不認得的段落只要回得出 JSON 就收：app 之後加欄位不用改伺服器"""
+    if v is None:
+        return True
+    if key == "version":
+        return _num(v) and float(v).is_integer()
+    if key in ("basic", "mixer", "grade"):                   # 名稱 → 數字
+        return isinstance(v, dict) and all(_num(x) for x in v.values())
+    if key == "curve":                                       # 頻道 → [x0, y0, x1, y1, …]
+        return isinstance(v, dict) and all(isinstance(pts, list) and all(_num(x) for x in pts) for pts in v.values())
+    if key == "masks":
+        return isinstance(v, list) and all(isinstance(m, dict) for m in v) and _plain(v)
+    if key == "source":
+        return isinstance(v, str)
+    if key == "look":
+        return isinstance(v, dict) and _plain(v)
+    if key == "crop":                                        # 範圍另外由 crop_ok 檢查；這裡只看算圖會用到的欄位是不是數字
+        return (isinstance(v, dict) and _plain(v) and all(k not in v or _num(v[k]) for k in ("quarter", "x", "y", "w", "h"))
+                and float(v.get("quarter", 0)).is_integer() and (v.get("angle") is None or _num(v["angle"])))
+    return _plain(v)
+
+
+def recipe_check(recipe) -> tuple[dict, list]:
+    """回傳（清過的配方, 型別不對的段落名稱）。
+    存檔時第二個不是空的就拒絕。讀存著的紀錄時用第一個：型別不對的段落整段當作沒有（null 的段落也拿掉），
+    剩下的照常用，所以後面算圖、回 JSON 的程式拿到的一定是對的形狀。"""
+    if not isinstance(recipe, dict):
+        return {}, ["recipe"]
+    clean, bad = {}, []
+    for k, v in recipe.items():
+        if not _section_ok(k, v):
+            bad.append(k)
+        elif v is not None:
+            clean[k] = v
+    return clean, bad
 
 
 def crop_ok(crop) -> bool:
@@ -276,7 +347,7 @@ def crop_ok(crop) -> bool:
         v = crop.get(k, d)
         if v is None and k == "angle":
             v = 0
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        if not _num(v):
             return False
         vals[k] = float(v)
     e = 1e-6
@@ -292,8 +363,7 @@ def crop_same(a, b) -> bool:
     for k, d in (("quarter", 0), ("angle", 0), ("x", 0), ("y", 0), ("w", 1), ("h", 1)):
         va, vb = a.get(k, d), b.get(k, d)
         va, vb = (d if va is None else va), (d if vb is None else vb)
-        num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-        if not (num(va) and num(vb) and abs(va - vb) <= 1e-6) and va != vb:
+        if not (_num(va) and _num(vb) and abs(va - vb) <= 1e-6) and va != vb:
             return False
     return True
 

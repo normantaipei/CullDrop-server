@@ -715,6 +715,55 @@ chk "$(dc 0.6 '{"angle":60,"quarter":6}')" 400 "…(quarter changed too)"
 chk "$(dc 0.6 '{"angle":10,"quarter":1}')" 200 "…and moving back into range saves"
 chk "$(dc 0.7 '{"angle":60,"quarter":5}')" 200 "…the old crop stays usable while it is in this photo's history"
 chk "$(dv '{"commit":"01d01d01d01d"}' $DU/restore | j 'd["commits"][0]["recipe"]["crop"]')" "{'angle': 60, 'quarter': 5}" "…and the old commit can be restored"
+# 每一段的型別在存檔時就檢查：以前 basic 傳陣列也收（200），到查調色版狀態才整個 500
+DN=$(curl -s -H "$T" $DU | j 'len(d["commits"])')
+for br in '{"basic":[1]}' '{"basic":"x"}' '{"basic":{"exposure":"1"}}' '{"basic":{"exposure":true}}' '{"basic":{"exposure":null}}' '{"basic":{"exposure":[1]}}' \
+          '{"basic":{"exposure":1e400}}' '{"basic":{"exposure":NaN}}' '{"basic":{"exposure":-Infinity}}' '{"basic":{"exposure":10000000}}' \
+          '{"mixer":[1]}' '{"mixer":{"red.hue":"a"}}' '{"curve":[0,0,1,1]}' '{"curve":{"rgb":"x"}}' '{"curve":{"rgb":[0,"a"]}}' '{"grade":5}' '{"grade":{"shadowsHue":{}}}' \
+          '{"masks":{}}' '{"masks":[1]}' '{"masks":[{"amount":NaN}]}' '{"source":1}' '{"version":"1"}' '{"version":1.5}' '{"look":[1]}' '{"later":Infinity}'; do
+  chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "{\"recipe\":$br}" $DU)" 400 "bad recipe type $br → 400"
+done
+$PY -c "
+import sys
+n = int(sys.argv[2]); open(sys.argv[1], 'w').write('{\"recipe\":{\"version\":1,\"masks\":[' + '{\"a\":' * n + '1' + '}' * n + ']}}')" $TMP/deep100.json 100
+$PY -c "
+import sys
+n = int(sys.argv[2]); open(sys.argv[1], 'w').write('{\"recipe\":{\"version\":1,\"masks\":' + '[' * n + ']' * n + '}}')" $TMP/deep5000.json 5000
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d @$TMP/deep100.json $DU)" 400 "a mask nested 100 levels deep → 400"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d @$TMP/deep5000.json $DU)" 400 "…5000 levels (the JSON parser gives up) → 400, not 500"
+chk "$(curl -s -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"version":1,"basic":[1]}}' $DU | j 'd["detail"]')" "調色資料格式錯誤（basic）" "…the message names the section"
+chk "$(curl -s -H "$T" -H 'Accept-Language: en' -H 'Content-Type: application/json' -d '{"recipe":{"curve":{"rgb":"x"}}}' $DU | j 'd["detail"]')" "Invalid color edit data (curve)" "…in English"
+chk "$(curl -s -H "$T" -H 'Accept-Language: ja' -H 'Content-Type: application/json' -d '{"recipe":{"masks":{}}}' $DU | j 'd["detail"]')" "カラー編集データの形式が正しくありません(masks)" "…in Japanese"
+chk "$(curl -s -H "$T" -H 'Accept-Language: en' -H 'Content-Type: application/json' -d '{"recipe":{"a b\n{0}":Infinity}}' $DU | j 'd["detail"]')" "Invalid color edit data (recipe)" "…an odd key name is not echoed back"
+chk "$(curl -s -H "$T" $DU | j 'len(d["commits"])')" "$DN" "none of the refused recipes was stored"
+chk "$(dv '{"recipe":{"version":1,"basic":{"exposure":0.33,"contrast":-5},"mixer":null,"curve":{"rgb":[0,0,1,1],"red":[]},"grade":{},"masks":[{"kind":"brush","strokes":[{"points":[[0.1,0.2]],"size":0.1}],"adjust":{"exposure":0.3}}],"source":"image","look":{"name":"x"},"later":{"a":[1,{"b":"c"}]}}}' \
+       | j '(len(d["commits"]) - '$DN', d["commits"][0]["recipe"]["later"], "mixer" in d["commits"][0]["recipe"])')" "(1, {'a': [1, {'b': 'c'}]}, False)" "a full recipe with a section this server does not know still saves (null sections read back as absent)"
+# 舊資料：型別檢查加上之前存進來的壞紀錄。讀得到（壞的段落當作沒有）、查狀態不會 500、可以還原、不擋打包
+oldrec() { $PY -c "
+import sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1])
+a, s = c.execute('SELECT album_id, MAX(seq) FROM develop_commits WHERE photo_id=?', (sys.argv[2],)).fetchone()
+c.execute('INSERT INTO develop_commits (id, album_id, photo_id, seq, device, kind, ref, recipe, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+          (sys.argv[3], a, sys.argv[2], s + 1, 'by-hand', 'edit', None, sys.argv[4], time.time()))
+c.commit()" "$TMP/data/culldrop.db" "$RP" "$1" "$2"; }
+oldrec 0bad0bad0001 '{"basic":[1],"curve":{"rgb":[0,0,0.5,0.6,1,1]},"mixer":{"red.hue":"a"},"version":1}'
+chk "$(curl -s -H "$T" $DU | j '(d["commits"][0]["id"], d["commits"][0]["recipe"])')" "('0bad0bad0001', {'curve': {'rgb': [0, 0, 0.5, 0.6, 1, 1]}, 'version': 1})" "an old record with wrong-typed sections reads back without them"
+chk "$(curl -s -w ' %{http_code}' $B/api/share/$RK/render/$RP | $PY -c "import sys, json; t = sys.stdin.read().rsplit(' ', 1); d = json.loads(t[0]); print(t[1], d['develop'], sorted(d['recipe']), d['state'])")" "200 0bad0bad0001 ['curve', 'version'] none" "…its render status is JSON (was a 500 page), with what is left of the recipe"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("develop") for p in d["photos"] if p["id"] == "'$RP'"]')" "[True]" "…still marked as colour-edited: the curve is usable"
+BEJ=$(curl -s -X POST $B/api/share/$RK/export | j 'd["job"]')
+for i in $(seq 1 60); do BES=$(curl -s $B/api/share/$RK/export/$BEJ | j '(d["state"], d["edited"], d["failed"])'); [ "${BES:0:7}" = "('done'" ] && break; sleep 0.5; done
+chk "$BES" "('done', 1, [])" "…and the album export renders it from what is left (was listed as failed)"
+oldrec 0bad0bad0002 '{"basic":{"exposure":Infinity},"masks":{},"version":1}'
+chk "$(curl -s -o /dev/null -w '%{http_code} %{content_type}' -H "$T" $DU)" "200 application/json" "an old record holding Infinity no longer breaks the history (was a 500 page)"
+chk "$(curl -s -H "$T" $DU | j '(d["commits"][0]["id"], d["commits"][0]["recipe"])')" "('0bad0bad0002', {'version': 1})" "…it reads back with nothing but the version"
+chk "$(curl -s -w ' %{http_code}' $B/api/share/$RK/render/$RP | $PY -c "import sys, json; t = sys.stdin.read().rsplit(' ', 1); d = json.loads(t[0]); print(t[1], d['develop'], d['state'])")" "200 None none" "…nothing usable left → the photo counts as not colour-edited"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("develop") for p in d["photos"] if p["id"] == "'$RP'"]')" "[None]" "…in the listing too"
+chk "$(curl -s -o /dev/null -w '%{http_code}' -X POST $B/api/share/$RK/render/$RP)" 404 "…and there is nothing to render"
+chk "$(curl -s -X POST $B/api/share/$RK/export | j '(d["state"] in ("done", "rendering"), d["failed"])')" "(True, [])" "…an export of the album goes through with nothing failed"
+oldrec 0bad0bad0003 'not json at all'
+chk "$(curl -s -H "$T" $DU | j '(d["commits"][0]["id"], d["commits"][0]["recipe"])')" "('0bad0bad0003', {})" "an unreadable old record reads back as an empty recipe"
+chk "$(dv '{"commit":"0bad0bad0001"}' $DU/restore | j '(d["commits"][0]["kind"], d["commits"][0]["ref"], d["commits"][0]["recipe"])')" "('restore', '0bad0bad0001', {'curve': {'rgb': [0, 0, 0.5, 0.6, 1, 1]}, 'version': 1})" "restoring an old bad record keeps only its well-typed sections"
+chk "$(dv '{"recipe":{"version":1,"basic":{"exposure":0.25},"curve":{"rgb":[0,0,0.5,0.6,1,1]}}}' | j 'd["commits"][0]["recipe"]["basic"]')" "{'exposure': 0.25}" "…and the photo can be edited and saved again"
 dv '{"commit":null}' $DU/restore > /dev/null
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $B/api/share/nokey/develop/$RP)" 404 "unknown share key → 404"
 chk "$(curl -s -H "$T" $DU | j 'd["commits"][0]["device"] != ""')" True "the commit records which device saved it"
