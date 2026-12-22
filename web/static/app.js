@@ -437,6 +437,25 @@
   document.getElementById("lb-prev").onclick = () => openLightbox((cur - 1 + visible.length) % visible.length);
   document.getElementById("lb-next").onclick = () => openLightbox((cur + 1) % visible.length);
   lb.onclick = (e) => { if (e.target === lb) lb.hidden = true; };
+  // 手指左右滑換張（和箭頭同一個動作，頭尾會繞回去）。只認單指、快、明顯橫向的一劃：
+  // 雙指（縮放）、頁面已放大（在拖畫面）、從底部工具列或修容畫面開始的都不算；不攔預設行為，上下捲動照舊。
+  let swipe = null;
+  const zoomed = () => (window.visualViewport?.scale || 1) > 1.02;
+  lb.addEventListener("touchstart", (e) => {
+    const el = e.target;
+    const onPhoto = el === lb || ["IMG", "VIDEO", "CANVAS"].includes(el.tagName);
+    if (e.touches.length !== 1 || zoomed() || !xp.hidden || !onPhoto || el.closest(".lb-bar, .rt-stage, .rt-panel")) { swipe = null; return; }
+    swipe = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
+  }, { passive: true });
+  lb.addEventListener("touchmove", (e) => { if (e.touches.length !== 1) swipe = null; }, { passive: true });
+  lb.addEventListener("touchcancel", () => { swipe = null; }, { passive: true });
+  lb.addEventListener("touchend", (e) => {
+    const s = swipe; swipe = null;
+    if (!s || e.touches.length || zoomed() || lb.hidden || visible.length < 2) return;
+    const dx = e.changedTouches[0].clientX - s.x, dy = e.changedTouches[0].clientY - s.y;
+    if (Math.abs(dx) < 48 || Math.abs(dx) < Math.abs(dy) * 1.5 || Date.now() - s.t > 800) return;
+    document.getElementById(dx < 0 ? "lb-next" : "lb-prev").click();
+  }, { passive: true });
   document.addEventListener("keydown", (e) => {
     if (!xp.hidden) { if (e.key === "Escape") closeExport(); return; }
     if (lb.hidden) return;
