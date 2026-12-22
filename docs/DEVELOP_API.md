@@ -52,7 +52,7 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 返圖頁按下載、「存到照片」、「全部 JPG」都先開設定面板，和 app 的「輸出」同一套規則（`server/app/shape.py`，對照 app 的 `ShareSize.swift`、`PhotoFrame.swift`）：裁比例 → 加邊框 → 縮尺寸。
 
 `GET|HEAD /shaped/{key}/{photo_id}?src=edit|orig&size=original|fb&aspect=original|4x5|1x1|2x3|9x16&frame=none|bar|barDark|gallery&lens=1&date=1`
-- 照設定做好的 JPG（q95，帶原圖的 EXIF、方向改成 1），來源是調色版或修容版時檔名 `<原檔名>_edit.jpg`，來源是原圖時用原檔名。設定什麼都沒動就直接給那張原檔（原本的檔名）。不認得的值當預設。
+- 照設定做好的 JPG（q95，帶原圖的 EXIF、方向改成 1），來源是調色版或修容版時檔名 `<原檔名>_edit.jpg`，來源是原圖時用原檔名。設定什麼都沒動就直接給那張原檔（原本的檔名）。
 - `size=fb`：整張（含邊框）長邊 2048（2026-12 實測 FB 網頁版長邊超過 2048 會被縮回 2048、2048 以下只重壓）。只用 JPEG 縮小解碼解到夠用的大小（多留 25%），61MP 約 0.2 秒、峰值約 150 MB。
 - `aspect`：照片直的用直的比例、橫的用橫的，從正中間裁。`frame`：白色／黑色資訊列（短邊 12%）、白框（四邊 4.5%、底 17%），字是原圖 EXIF 的機型、焦距、光圈、快門、ISO、鏡頭、日期。字型用 DejaVu（`fonts-dejavu-core`，安裝腳本和 Docker 會裝）；找不到就用 Pillow 內建的。
 - `src=edit` 而調色版還沒做好 → 409「調色版還沒做好」（頁面先走 `/render` 等它做好）。
