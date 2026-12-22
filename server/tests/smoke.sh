@@ -885,6 +885,21 @@ import zipfile, io; from PIL import Image
 z = zipfile.ZipFile('$TMP/shaped.zip'); n = z.namelist()
 print(n, Image.open(io.BytesIO(z.read(n[0]))).size)")" "['RT01_edit.jpg'] (800, 896)" "zip with settings: one shaped file per photo"
 chk "$(ls $TMP/data/render/shaped/*/ | grep -c "${RP}_.*_fb-1x1-bar-11.jpg")" 1 "shaped files are kept for reuse"
+# 檔名：來源是原圖（沒編輯、或調色版做不出來）就用原檔名，_edit.jpg 只給真的編輯過的
+chk "$(curl -s -D - -o /dev/null "$SH?src=orig&frame=bar" | grep -i '^content-disposition' | grep -c 'RT01.JPG')" 1 "shaped from the original keeps the original name"
+chk "$(curl -s $B/api/share/$RK | j '[p.get("render_state") for p in d["photos"] if p["id"] == "'$RP'"]')" "['done']" "the listing carries render_state"
+GOODC=$(curl -s -H "$T" $B/api/share/$RK/develop/$RP | j 'd["commits"][0]["id"]')
+curl -s -o /dev/null -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"version":1,"source":"image","basic":{"exposure":"bad"}}}' $B/api/share/$RK/develop/$RP
+FEJ=$(curl -s -X POST "$B/api/share/$RK/export?src=edit&size=fb&aspect=1x1&frame=bar" | j 'd["job"]')
+chk "$(waitdone $B/api/share/$RK/export/$FEJ 'd["state"]')" done "export with a photo whose render fails still finishes"
+chk "$(curl -s $B/api/share/$RK/export/$FEJ | j 'str(d["failed"]).count("RT01.JPG")')" 1 "…and lists it as failed"
+curl -s -o $TMP/failed.zip $B/api/share/$RK/export/$FEJ/zip
+chk "$($PY -c "import zipfile; print(zipfile.ZipFile('$TMP/failed.zip').namelist())")" "['RT01.JPG']" "…in the zip it keeps the original name, not _edit.jpg"
+chk "$(curl -s $B/api/share/$RK | j '[(p.get("render_state"), p.get("render_ready")) for p in d["photos"] if p["id"] == "'$RP'"]')" "[('failed', None)]" "the listing says the render failed"
+chk "$(curl -s -D - -o /dev/null "$SH?src=edit&frame=bar" | grep -i '^content-disposition' | grep -c 'RT01.JPG')" 1 "single shaped download of a failed render keeps the original name too"
+curl -s -o /dev/null -H "$T" -H 'Content-Type: application/json' -d "{\"commit\":\"$GOODC\"}" $B/api/share/$RK/develop/$RP/restore
+curl -s -o /dev/null -X POST $RR; waitdone $RR 'd["state"]' >/dev/null
+chk "$(curl -s $B/api/share/$RK | j '[p.get("render_state") for p in d["photos"] if p["id"] == "'$RP'"]')" "['done']" "restoring the good recipe brings the render back"
 echo "— 連結預覽圖用編輯後的版本"
 curl -s -o /dev/null -H "$T" -H 'Content-Type: application/json' -d '{"stars":5}' $B/api/photos/$RP/rating
 ROG=$(ogurl $RK)

@@ -16,7 +16,7 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 - 沒調色的照片：`{"photo_id", "develop": null, "state": "none"}`；對它 POST → 404「這張照片沒有調色」。
 - 有修容的照片，調色版是做在修容後的圖上（和 app 一樣）；`look` 和相簿 JSON 裡的 `look` 是同一個值，配方或修容改了就換。
-- 相簿 JSON（`GET /api/share/{key}`）裡調色版做好的照片多 `"render_ready": true` 和 `"render_v": "<tag>"`。
+- 相簿 JSON（`GET /api/share/{key}`）裡調色版做好的照片多 `"render_ready": true` 和 `"render_v": "<tag>"`。每張有調色的照片另外帶 `"render_state"`：`none`（還沒算）、`queued`、`rendering`、`done`、`failed`（做不出來，下載和打包會用原圖）。
 - `skipped`：網頁版做不到、這張照片又有用到的項目，前端拿來提示「這些效果要在 app 看」。可能的值：
   `clarity` `dehaze` `glow` `vignette` `sharpen` `luminanceNoise` `colorNoise` `denoise`（app 的 AI 降噪，模型只在手機上） `masks`；配方來源是 RAW（`source: "raw"`）時還有 `temperature` `tint`（RAW 的白平衡伺服器做不到，用原本的 JPG 當底）。
 - **對著 RAW 調的紀錄（`source: "raw"`）照 app 的預覽校正**：伺服器只有相機的 JPG 可以當底，RAW 的色溫是絕對值（K）、換算不了，
@@ -45,14 +45,14 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 舊的 `GET /api/share/{key}/zip` 不變；有已做好的調色版會一起放 `_edit.jpg`，但不會臨時算圖。
 
 打包也可以帶輸出設定（見下一節）：`POST /api/share/{key}/export?min_stars=0&src=edit&size=fb&aspect=4x5&frame=bar`。
-有設定時 zip 裡每張只放一個 `<原檔名>_edit.jpg`（`src=edit`：調色版 → 修容版 → 原圖；`src=orig`：原圖），照設定裁、加框、縮。設定不同就是不同的 `job`。
+有設定時 zip 裡每張只放一個檔（`src=edit`：調色版 → 修容版 → 原圖；`src=orig`：原圖），照設定裁、加框、縮。來源是調色版或修容版叫 `<原檔名>_edit.jpg`；來源是原圖（沒編輯過、或調色版做不出來）維持原檔名，免得把算圖失敗的當成調色版。設定不同就是不同的 `job`。
 
 ## 下載前的輸出設定（裁切比例、相機資訊邊框、FB 優化輸出）
 
 返圖頁按下載、「存到照片」、「全部 JPG」都先開設定面板，和 app 的「輸出」同一套規則（`server/app/shape.py`，對照 app 的 `ShareSize.swift`、`PhotoFrame.swift`）：裁比例 → 加邊框 → 縮尺寸。
 
 `GET|HEAD /shaped/{key}/{photo_id}?src=edit|orig&size=original|fb&aspect=original|4x5|1x1|2x3|9x16&frame=none|bar|barDark|gallery&lens=1&date=1`
-- 照設定做好的 JPG（q95，帶原圖的 EXIF、方向改成 1），檔名 `<原檔名>_edit.jpg`。設定什麼都沒動就直接給那張原檔（原本的檔名）。不認得的值當預設。
+- 照設定做好的 JPG（q95，帶原圖的 EXIF、方向改成 1），來源是調色版或修容版時檔名 `<原檔名>_edit.jpg`，來源是原圖時用原檔名。設定什麼都沒動就直接給那張原檔（原本的檔名）。不認得的值當預設。
 - `size=fb`：整張（含邊框）長邊 2048（2026-12 實測 FB 網頁版長邊超過 2048 會被縮回 2048、2048 以下只重壓）。只用 JPEG 縮小解碼解到夠用的大小（多留 25%），61MP 約 0.2 秒、峰值約 150 MB。
 - `aspect`：照片直的用直的比例、橫的用橫的，從正中間裁。`frame`：白色／黑色資訊列（短邊 12%）、白框（四邊 4.5%、底 17%），字是原圖 EXIF 的機型、焦距、光圈、快門、ISO、鏡頭、日期。字型用 DejaVu（`fonts-dejavu-core`，安裝腳本和 Docker 會裝）；找不到就用 Pillow 內建的。
 - `src=edit` 而調色版還沒做好 → 409「調色版還沒做好」（頁面先走 `/render` 等它做好）。
