@@ -957,7 +957,8 @@ chk "$(ls $TMP/data/render/shaped/*/ | grep -c "${RP}_.*_fb-1x1-bar-11.jpg")" 1 
 chk "$(curl -s -D - -o /dev/null "$SH?src=orig&frame=bar" | grep -i '^content-disposition' | grep -c 'RT01.JPG')" 1 "shaped from the original keeps the original name"
 chk "$(curl -s $B/api/share/$RK | j '[p.get("render_state") for p in d["photos"] if p["id"] == "'$RP'"]')" "['done']" "the listing carries render_state"
 GOODC=$(curl -s -H "$T" $B/api/share/$RK/develop/$RP | j 'd["commits"][0]["id"]')
-curl -s -o /dev/null -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"version":1,"source":"image","basic":{"exposure":"bad"}}}' $B/api/share/$RK/develop/$RP
+# 要一筆「存得進去、但算不出來」的配方：型別不對的存檔時就 400 了，所以用型別對、數值離譜的（2 ** 5000.5 會溢位）
+chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":{"version":1,"source":"image","basic":{"exposure":5000.5}}}' $B/api/share/$RK/develop/$RP)" 200 "a recipe with the right types but an absurd value still saves (its render will fail)"
 FEJ=$(curl -s -X POST "$B/api/share/$RK/export?src=edit&size=fb&aspect=1x1&frame=bar" | j 'd["job"]')
 chk "$(waitdone $B/api/share/$RK/export/$FEJ 'd["state"]')" done "export with a photo whose render fails still finishes"
 chk "$(curl -s $B/api/share/$RK/export/$FEJ | j 'str(d["failed"]).count("RT01.JPG")')" 1 "…and lists it as failed"
