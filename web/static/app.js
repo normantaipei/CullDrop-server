@@ -45,7 +45,8 @@
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const renders = new Map();   // photo id → 最後一次查到的狀態
   // 調色版做不出來的那張，ZIP 裡不會有 _edit.jpg：下載選單的個數要跟著少
-  const renderFailed = (p) => !!p.develop && renders.get(p.id)?.state === "failed";
+  // 相簿 API 每張有調色的照片帶 render_state，一打開就知道；之後查到的狀態（renders）比較新，以它為準
+  const renderFailed = (p) => !!p.develop && (renders.get(p.id)?.state || p.render_state) === "failed";
   function noteRender(p, s) {
     const was = renderFailed(p);
     renders.set(p.id, s);
@@ -203,7 +204,9 @@
   async function shapedFile(p, o, src) {
     if (isPlain(o)) return fileFor(p, src === "orig");
     if (src !== "orig" && p.develop) await ensureRender(p);
-    return { url: shapedUrl(p, src, o), name: editName(p.name) };
+    // 檔名跟伺服器一致：來源是原圖（選原檔、沒編輯過、調色版做不出來又沒修容）用原檔名，其他才是 _edit.jpg
+    const fromOriginal = src === "orig" || !isEdited(p) || (renderFailed(p) && !p.retouch);
+    return { url: shapedUrl(p, src, o), name: fromOriginal ? p.name : editName(p.name) };
   }
 
   // 輸出寬高（shape.py output_size 的 JS 版），只拿來顯示
@@ -423,7 +426,7 @@
         if ((photo.retouch || null) === commit) return;
         photo.retouch = commit;
         // 調色版做在修容後的圖上：修容換了，伺服器的 look 也換了，舊的調色版和 app 預覽都不能用
-        renders.delete(photo.id); photo.render_ready = false; photo.look_ready = false;
+        renders.delete(photo.id); delete photo.render_state; photo.render_ready = false; photo.look_ready = false;
         render(); renderMenu();
         const i = visible.indexOf(photo);
         if (!lb.hidden && i >= 0) openLightbox(i);
