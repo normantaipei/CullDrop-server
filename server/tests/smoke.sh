@@ -687,13 +687,13 @@ D1=$(dv '{"recipe":{"version":1,"basic":{"exposure":0.5}}}' | j 'd["commits"][0]
 chk "${#D1}" 12 "saving a recipe makes a commit"
 chk "$(dv '{"recipe":{"version":1,"basic":{"exposure":0.5}}}' | j 'len(d["commits"])')" 1 "saving the same recipe again adds nothing"
 chk "$(dv '{"recipe":{"version":1,"basic":{"exposure":0.5,"contrast":20},"curve":{"rgb":[0,0,0.5,0.6,1,1]}}}' | j '(len(d["commits"]), d["commits"][0]["recipe"]["basic"]["contrast"], d["commits"][0]["kind"])')" "(2, 20, 'edit')" "a second commit, newest first"
+chk "$(curl -s -H "$T" -H 'Accept-Language: en' -H 'Content-Type: application/json' -d '{"commit":"000000000000"}' $DU/restore | j 'd["detail"]')" "Color edit record not found" "unknown commit: message in English"
+chk "$(curl -s -H "$T" -H 'Accept-Language: en' -H 'Content-Type: application/json' -d '{"recipe":[1,2]}' $DU | j 'd["detail"]')" "Invalid color edit data" "bad recipe: message in English"
+chk "$(curl -s -H "$T" -H 'Accept-Language: ja' -H 'Content-Type: application/json' -d 'not json' $DU | j 'd["detail"]')" "カラー編集データの形式が正しくありません" "broken body: message in Japanese"
 chk "$(dv "{\"commit\":\"$D1\"}" $DU/restore | j '(len(d["commits"]), d["commits"][0]["kind"], d["commits"][0]["ref"] == "'$D1'", d["commits"][0]["recipe"]["basic"])')" "(3, 'restore', True, {'exposure': 0.5})" "restoring is a commit of its own"
 chk "$(dv '{"commit":null}' $DU/restore | j '(len(d["commits"]), d["commits"][0]["recipe"])')" "(4, {})" "restore to the original = an empty recipe"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"commit":"000000000000"}' $DU/restore)" 404 "unknown commit → 404"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d '{"recipe":[1,2]}' $DU)" 400 "a recipe must be an object"
-chk "$(curl -s -H "$T" -H 'Accept-Language: en' -H 'Content-Type: application/json' -d '{"commit":"000000000000"}' $DU/restore | j 'd["detail"]')" "Color edit record not found" "unknown commit: message in English"
-chk "$(curl -s -H "$T" -H 'Accept-Language: en' -H 'Content-Type: application/json' -d '{"recipe":[1,2]}' $DU | j 'd["detail"]')" "Invalid color edit data" "bad recipe: message in English"
-chk "$(curl -s -H "$T" -H 'Accept-Language: ja' -H 'Content-Type: application/json' -d 'not json' $DU | j 'd["detail"]')" "カラー編集データの形式が正しくありません" "broken body: message in Japanese"
 for bc in '{"w":1.5,"h":1}' '{"x":0,"y":0,"w":0,"h":1}' '{"x":-0.2,"y":0,"w":0.5,"h":0.5}' '{"quarter":"a"}' '{"x":0.6,"y":0,"w":0.6,"h":1}' '[1]'; do
   chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" -H 'Content-Type: application/json' -d "{\"recipe\":{\"crop\":$bc}}" $DU)" 400 "bad crop $bc → 400"
 done
