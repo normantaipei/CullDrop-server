@@ -1778,7 +1778,21 @@
     const isDirty = (f) => (f.saved ? !sameParams(f.params, f.saved.params) : edited(f));
     const blank = () => ({ params: {}, prims: [], bprims: [], shapes: {}, layers: [] });
     /** 把伺服器上的那一份放回這張臉 */
-    const fromSaved = (f) => { const r = f.saved; Object.assign(f, r ? { params: { ...r.params }, prims: r.prims, bprims: r.body || [], shapes: r.shapes || {}, layers: r.layers || [] } : blank()); };
+    const fromSaved = (f) => { const r = f.saved; Object.assign(f, r ? { params: { ...r.params }, prims: r.prims, bprims: r.body || [], shapes: r.shapes || {}, layers: r.layers || [] } : blank()); f.preset = presetOf(f); };
+    /** 存檔只記數值、不記套了哪個一鍵預設：照數值認回來（某個預設乘上某個強度剛好等於現在的數值），重開後預設才會亮著、強度才能接著調 */
+    const presetOf = (f) => {
+      if (!Object.values(f.params || {}).some(Boolean)) return null;
+      const strengths = [100, ...Array.from({ length: 30 }, (_, i) => (i + 1) * 5)];
+      for (const [name, values] of PRESETS) for (const strength of strengths) {
+        const want = {};
+        for (const [k, , min] of SLIDERS) {
+          const v = clamp(Math.round((Number(values[k]) || 0) * strength / 100), min, 100);
+          if (v && !blocked(f, k)) want[k] = v;
+        }
+        if (sameParams(want, f.params)) return { name, values, strength };
+      }
+      return null;
+    };
     const dirtyFaces = () => S.faces.filter(isDirty);
     const ordered = () => [...S.faces].sort((a, b) => (a.box[0] + a.box[2]) - (b.box[0] + b.box[2]));
     /** 「臉 N」：照片上由左到右數。紀錄裡的臉可能已經被重設、id 對不上了，就用它當時的位置找 */
@@ -2512,7 +2526,7 @@
     saveTop.onclick = () => commit(false);
     saveFoot.onclick = () => commit(false);
     // 還原這張臉 = 丟掉這次還沒存的修改，回到上次存檔的樣子（沒存過就是原圖）。要連存過的也清掉用「全部歸零」
-    reset.onclick = () => { const f = selected(); if (!f || S.preview) return; remember([f]); fromSaved(f); f.preset = null; remesh(); refresh(); };
+    reset.onclick = () => { const f = selected(); if (!f || S.preview) return; remember([f]); fromSaved(f); remesh(); refresh(); };
     zeroBtn.onclick = () => { const f = selected(); if (!f || S.preview) return; remember([f]); Object.assign(f, blank()); f.preset = null; remesh(); refresh(); };
     nameIn.addEventListener("input", () => nameIn.classList.remove("need"));
 
