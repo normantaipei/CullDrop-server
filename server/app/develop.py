@@ -223,13 +223,40 @@ def ramp(l, lo, hi):
     return t * t * (3 - 2 * t)
 
 
-# 鮮豔度依色相的權重（對 app 的 CIVibrance 實測擬合；色相是 sRGB HSL 的度數）
-VIB_HUE = (np.array([0, 15, 30, 45, 60, 120, 150, 180, 210, 240, 270, 300, 330, 345, 360], np.float32),
-           np.array([.2, .22, .3, .5, .75, .72, .75, .95, .9, .9, .78, .65, .22, .2, .2], np.float32))
+# 鮮豔度：對 app 的 CIVibrance 用色塊圖（每個頻道 17 階、4913 色）實測出來的行為。
+#   · 灰點是線性 RGB 的平均，顏色沿著「灰點 → 原色」這條線移動
+#   · s = 離色域邊界的比例（0 是灰、1 是有頻道碰到 0 或 1）；正值時 1 - s' = (1 - s)^p，
+#     所以接近灰的加最多、已經貼到邊界的完全不動；p 只看強度和色相
+#   · 膚色（紅到橙黃）幾乎不動：p 另有一條很平的曲線，兩條之間用色相混
+#   · 負值是線性的：k = 1 + 強度 × f(s)，貼近邊界的減得多一點；膚色只減一小部分
+VIB_AMOUNT = np.array([0, .15, .3, .6, 1], np.float32)
+VIB_POWER = np.array([1, 1.36, 1.72, 2.30, 2.85], np.float32)
+VIB_POWER_SKIN = np.array([1, 1.05, 1.095, 1.13, 1.14], np.float32)
+VIB_HUE = (np.array([0, 3, 42, 54, 60, 327, 345, 357, 360], np.float32),   # sRGB HSL 色相 → 0 膚色、1 一般
+           np.array([.1, 0, 0, .3, 1, 1, .6, .55, .1], np.float32))
+VIB_NEG, VIB_NEG_EDGE, VIB_NEG_SKIN = 0.64, 0.20, 0.18
 
-VIB_GAIN = 1.55
 
-VERSION = 2  # 渲染演算法版本：改了會讓畫面不同的地方就加一，快取會跟著失效
+def vibrance(lin, vib):
+    g = lin.mean(-1, keepdims=True)
+    c = np.clip(lin, 0, 1)
+    gc = c.mean(-1, keepdims=True)
+    s = np.clip(np.maximum((gc - c.min(-1, keepdims=True)) / np.maximum(gc, 1e-6),
+                           (c.max(-1, keepdims=True) - gc) / np.maximum(1 - gc, 1e-6)), 0, 1)
+    e = linear_to_srgb(c)
+    u = np.interp(rgb_to_hsl(e[..., 0], e[..., 1], e[..., 2])[0][..., None], VIB_HUE[0], VIB_HUE[1]).astype(np.float32)
+    if vib > 0:
+        v = min(vib, 1)
+        ps = np.float32(np.interp(v, VIB_AMOUNT, VIB_POWER_SKIN))
+        p = ps + (np.float32(np.interp(v, VIB_AMOUNT, VIB_POWER)) - ps) * u
+        k = np.where(s > 1e-3, (1 - (1 - s) ** p) / np.maximum(s, 1e-3), p)
+    else:
+        f = VIB_NEG + VIB_NEG_EDGE * np.clip((s - 0.7) / 0.3, 0, 1)
+        k = 1 + max(vib, -1) * f * (VIB_NEG_SKIN + (1 - VIB_NEG_SKIN) * u)
+    return g + (lin - g) * k.astype(np.float32)
+
+
+VERSION = 3 # 渲染演算法版本：改了會讓畫面不同的地方就加一，快取會跟著失效
 SKIPPABLE = ("clarity", "dehaze", "glow", "vignette", "sharpen", "luminanceNoise", "colorNoise", "denoise")   # denoise：app 的 AI 降噪（模型只在手機上）
 RAW_ONLY = ("temperature", "tint", "sharpen", "luminanceNoise", "colorNoise")
 
@@ -397,15 +424,22 @@ def _affine(W, H, deg, scale):
     return (c, s, cx - c * cx - s * cy, -s, c, cy + s * cx - c * cy)
 
 
+ZONE_BLUR = 0.006   # 遮罩的模糊半徑 = 圖寬 × 0.006（和 app 的 DevelopPipeline.luma 一樣）
+
+
+def _zone_luma(lin, size) -> Image.Image:
+    """app 的明暗遮罩：Rec.709 亮度（上限 1）用 gamma 1/2.2 編碼後做高斯模糊。lin 是曝光、白平衡之後的線性值"""
+    l8 = Image.fromarray((np.clip(lin @ LUMA, 0, 1) ** np.float32(1 / 2.2) * 255 + 0.5).astype(np.uint8))
+    return l8.filter(ImageFilter.GaussianBlur(size[0] * ZONE_BLUR))
+
+
 def zone_mask(img: Image.Image, b: dict, work_edge: int = 1024) -> Image.Image | None:
-    """亮部/陰影遮罩：模糊過的亮度（半徑短邊 2%）很平滑，所以在縮小圖上算完再放大回原尺寸，省記憶體也省時間"""
+    """亮部/陰影遮罩：模糊過的亮度很平滑，所以在縮小圖上算完再放大回原尺寸，省記憶體也省時間"""
     if not (b.get("highlights") or b.get("shadows")):
         return None
     small = img.copy()
     small.thumbnail((work_edge, work_edge), Image.BILINEAR)
-    lin = _exposure_wb(srgb_to_linear(np.asarray(small, np.float32) / 255), b)
-    l8 = Image.fromarray((np.clip(linear_to_srgb(lin @ LUMA), 0, 1) * 255 + 0.5).astype(np.uint8))
-    l8 = l8.filter(ImageFilter.GaussianBlur(min(small.size) * 0.02))
+    l8 = _zone_luma(_exposure_wb(srgb_to_linear(np.asarray(small, np.float32) / 255), b), small.size)
     return l8.resize(img.size, Image.BILINEAR) if l8.size != img.size else l8
 
 
@@ -574,10 +608,9 @@ def render(img: Image.Image, recipe: dict, timings: dict | None = None, lb=None,
     lin = _exposure_wb(lin, b)
     hi, sh = b.get("highlights", 0) / 100, b.get("shadows", 0) / 100
     if hi or sh:
-        # app：明暗遮罩先模糊（半徑約短邊 2%），亮部 ±1.2EV、陰影 ±1.5EV 用遮罩混回去
+        # app：明暗遮罩先模糊，亮部 ±1.2EV、陰影 ±1.5EV 用遮罩混回去
         if lb is None:
-            l8 = Image.fromarray((np.clip(linear_to_srgb(lin @ LUMA), 0, 1) * 255).astype(np.uint8))
-            lb = np.asarray(l8.filter(ImageFilter.GaussianBlur(min(img.size) * 0.02)), np.float32) / 255
+            lb = np.asarray(_zone_luma(lin, img.size), np.float32) / 255
         if hi:
             m = ramp(lb, 0.4, 0.95)[..., None]
             lin = lin * (1 - m) + lin * np.float32(2 ** (hi * 1.2)) * m
@@ -598,18 +631,8 @@ def render(img: Image.Image, recipe: dict, timings: dict | None = None, lb=None,
 
     t0 = time.perf_counter()
     vib, sat = b.get("vibrance", 0) / 100, b.get("saturation", 0) / 100
-    if vib:  # CIVibrance 的近似（對 app 實測擬合）：以 RGB 平均為灰點，越不飽和加越多；負值幾乎均勻
-        g = lin.mean(-1, keepdims=True)
-        if vib > 0:
-            s = linear_to_srgb(np.clip(lin, 0, 1))
-            mx = s.max(-1, keepdims=True)
-            r = (mx - s.min(-1, keepdims=True)) / np.maximum(mx, 1e-4)  # 0..1，已經很飽和的少加
-            h = rgb_to_hsl(s[..., 0], s[..., 1], s[..., 2])[0][..., None]
-            w = np.interp(h, VIB_HUE[0], VIB_HUE[1]).astype(np.float32)  # 膚色（紅橙）少加，藍最多
-            k = 1 + VIB_GAIN * vib * w * np.clip(1 - 1.6 * np.maximum(r - 0.4, 0), 0.1, 1)
-        else:
-            k = np.float32(1 + 0.645 * vib)
-        lin = g + (lin - g) * k
+    if vib:
+        lin = vibrance(lin, vib)
     if sat:
         y = (lin @ LUMA)[..., None]
         lin = y + (lin - y) * np.float32(1 + sat)

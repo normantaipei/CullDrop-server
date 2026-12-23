@@ -22,6 +22,7 @@ JPEG_QUALITY = 95
 SIZES = ("original", "fb")
 ASPECTS = {"original": None, "4x5": 4 / 5, "1x1": 1.0, "2x3": 2 / 3, "9x16": 9 / 16}
 FRAMES = ("none", "bar", "barDark", "gallery")
+SWITCH = ("0", "1", "false", "true")       # lens／date：要不要印鏡頭、日期
 
 
 @dataclass(frozen=True)
@@ -33,8 +34,15 @@ class Options:
     date: bool = True
 
     @staticmethod
-    def parse(size: str = "original", aspect: str = "original", frame: str = "none", lens: str = "1", date: str = "1") -> "Options":
-        """網址參數 → 設定；不認得的值當成預設，不報錯（舊網址、手打的參數）"""
+    def parse(size: str = "original", aspect: str = "original", frame: str = "none", lens: str = "1", date: str = "1",
+              strict: bool = False) -> "Options":
+        """網址參數 → 設定。strict（對外的網址）：不認得的值丟 ValueError(參數名)，不能悄悄給另一種尺寸的檔；
+        不 strict（伺服器自己存下來的設定）：不認得的當成預設"""
+        if strict:
+            for name, value, ok in (("size", size, SIZES), ("aspect", aspect, ASPECTS), ("frame", frame, FRAMES),
+                                    ("lens", lens, SWITCH), ("date", date, SWITCH)):
+                if value not in ok:
+                    raise ValueError(name)
         return Options(size if size in SIZES else "original", aspect if aspect in ASPECTS else "original",
                        frame if frame in FRAMES else "none", lens not in ("0", "false"), date not in ("0", "false"))
 
