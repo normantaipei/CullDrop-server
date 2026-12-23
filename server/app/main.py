@@ -1736,7 +1736,9 @@ def share_album(key: str):
         if p["id"] in looks:
             p["develop"] = True                # 在 app 調過色（app 的相簿上標示用）
             p["look"] = looks[p["id"]][0]      # 編輯後的預覽（app 用）：該用哪一份、傳上來了沒
-            if render_path(a["id"], p["id"], p["look"], "o").exists():
+            # 調色版的算圖狀態（none|queued|rendering|done|failed）：返圖頁一打開就知道哪幾張做不出來，下載數量才算得對
+            p["render_state"] = render_state(a["id"], p["id"], p["look"])[0]
+            if p["render_state"] == "done":
                 p["render_ready"] = True       # 伺服器的調色版做好了（返圖頁用 /media/<key>/render/<look>/…?v=<render_v>）
                 p["render_v"] = render_tag(a["id"], p["id"], p["look"])
             if looks[p["id"]][1]:
@@ -2451,7 +2453,10 @@ def export_zip(key: str, job: str):
                 source, tag = retouch_path(a["id"], e["id"], e["retouch"], "o"), "t" + e["retouch"]
             else:
                 source, tag = original_path(e["id"]), "o"
-            add(edit_name(e["filename"]), lambda a=a["id"], p=e["id"], s=source, t=tag: shaped_file(a, p, s, t, opts))
+            # 檔名：真的是調色版／修容版才叫 _edit.jpg；用原圖做的（沒編輯過、或調色版做不出來）維持原檔名，
+            # 不然客戶會把算圖失敗那張當成調色版
+            name = e["filename"] if tag == "o" else edit_name(e["filename"])
+            add(name, lambda a=a["id"], p=e["id"], s=source, t=tag: shaped_file(a, p, s, t, opts))
             continue
         add(e["filename"], original_path(e["id"]))
         if e.get("look"):
@@ -2570,7 +2575,7 @@ def shape_source(con, album_id: int, photo_id: str, src: str, kind: str = "o"):
 @app.api_route("/shaped/{key}/{photo_id}", methods=["GET", "HEAD"])
 def shaped_media(key: str, photo_id: str, src: str = "edit", size: str = "original", aspect: str = "original",
                  frame: str = "none", lens: str = "1", date: str = "1", preview: int = 0):
-    """下載用：照輸出設定做好的 JPG（檔名 <原檔名>_edit.jpg）。設定什麼都沒動就直接給那張原檔。
+    """下載用：照輸出設定做好的 JPG（來源是調色版／修容版時檔名 <原檔名>_edit.jpg，來源是原圖時用原檔名）。設定什麼都沒動就直接給那張原檔。
     preview=1：設定畫面的預覽（小圖、不留快取）"""
     if not SHA_RE.match(photo_id):
         raise HTTPException(404)
@@ -2590,7 +2595,7 @@ def shaped_media(key: str, photo_id: str, src: str = "edit", size: str = "origin
             data = shaping.shape(source, opts, info, max_edge=SHAPE_PREVIEW_EDGE)
         # 邊框上沒字可寫（截圖、EXIF 被清掉）：頁面要說一聲
         return Response(data, media_type="image/jpeg", headers={**no_store, "X-Culldrop-Shot-Info": "0" if info.empty else "1"})
-    name = edit_name(r["filename"]) if edited or not opts.plain else r["filename"]
+    name = edit_name(r["filename"]) if edited else r["filename"]     # 用原圖做的（含調色版做不出來）維持原檔名，和打包一致
     if not opts.plain:
         source = shaped_file(a["id"], photo_id, source, tag, opts)
     return FileResponse(source, media_type="image/jpeg", headers=no_store, filename=name)
