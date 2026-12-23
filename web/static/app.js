@@ -44,13 +44,21 @@
   // 伺服器的調色版：GET 只查、POST 排隊。同時只算一張，所以要排隊等、每 1.5 秒問一次
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const renders = new Map();   // photo id → 最後一次查到的狀態
+  // 調色版做不出來的那張，ZIP 裡不會有 _edit.jpg：下載選單的個數要跟著少
+  // 相簿 API 每張有調色的照片帶 render_state，一打開就知道；之後查到的狀態（renders）比較新，以它為準
+  const renderFailed = (p) => !!p.develop && (renders.get(p.id)?.state || p.render_state) === "failed";
+  function noteRender(p, s) {
+    const was = renderFailed(p);
+    renders.set(p.id, s);
+    if (was !== renderFailed(p) && album) renderMenu();
+  }
   async function renderStatus(p, queue) {
     const r = await fetch(`${api}/render/${p.id}`, queue ? { method: "POST" } : undefined);
     if (!r.ok) throw new Error(r.status);
     const s = await r.json();
     if (s.look) p.look = s.look;
     if (s.state === "done") { p.render_ready = true; if (s.tag) p.render_v = s.tag; }
-    renders.set(p.id, s);
+    noteRender(p, s);
     return s;
   }
   /** 排隊並等到做好或失敗；alive() 變 false 就不等了（回最後的狀態） */
@@ -196,7 +204,9 @@
   async function shapedFile(p, o, src) {
     if (isPlain(o)) return fileFor(p, src === "orig");
     if (src !== "orig" && p.develop) await ensureRender(p);
-    return { url: shapedUrl(p, src, o), name: editName(p.name) };
+    // 檔名跟伺服器一致：來源是原圖（選原檔、沒編輯過、調色版做不出來又沒修容）用原檔名，其他才是 _edit.jpg
+    const fromOriginal = src === "orig" || !isEdited(p) || (renderFailed(p) && !p.retouch);
+    return { url: shapedUrl(p, src, o), name: fromOriginal ? p.name : editName(p.name) };
   }
 
   // 輸出寬高（shape.py output_size 的 JS 版），只拿來顯示
@@ -416,7 +426,7 @@
         if ((photo.retouch || null) === commit) return;
         photo.retouch = commit;
         // 調色版做在修容後的圖上：修容換了，伺服器的 look 也換了，舊的調色版和 app 預覽都不能用
-        renders.delete(photo.id); photo.render_ready = false; photo.look_ready = false;
+        renders.delete(photo.id); delete photo.render_state; photo.render_ready = false; photo.look_ready = false;
         render(); renderMenu();
         const i = visible.indexOf(photo);
         if (!lb.hidden && i >= 0) openLightbox(i);
@@ -427,6 +437,25 @@
   document.getElementById("lb-prev").onclick = () => openLightbox((cur - 1 + visible.length) % visible.length);
   document.getElementById("lb-next").onclick = () => openLightbox((cur + 1) % visible.length);
   lb.onclick = (e) => { if (e.target === lb) lb.hidden = true; };
+  // 手指左右滑換張（和箭頭同一個動作，頭尾會繞回去）。只認單指、快、明顯橫向的一劃：
+  // 雙指（縮放）、頁面已放大（在拖畫面）、從底部工具列或修容畫面開始的都不算；不攔預設行為，上下捲動照舊。
+  let swipe = null;
+  const zoomed = () => (window.visualViewport?.scale || 1) > 1.02;
+  lb.addEventListener("touchstart", (e) => {
+    const el = e.target;
+    const onPhoto = el === lb || ["IMG", "VIDEO", "CANVAS"].includes(el.tagName);
+    if (e.touches.length !== 1 || zoomed() || !xp.hidden || !onPhoto || el.closest(".lb-bar, .rt-stage, .rt-panel")) { swipe = null; return; }
+    swipe = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
+  }, { passive: true });
+  lb.addEventListener("touchmove", (e) => { if (e.touches.length !== 1) swipe = null; }, { passive: true });
+  lb.addEventListener("touchcancel", () => { swipe = null; }, { passive: true });
+  lb.addEventListener("touchend", (e) => {
+    const s = swipe; swipe = null;
+    if (!s || e.touches.length || zoomed() || lb.hidden || visible.length < 2) return;
+    const dx = e.changedTouches[0].clientX - s.x, dy = e.changedTouches[0].clientY - s.y;
+    if (Math.abs(dx) < 48 || Math.abs(dx) < Math.abs(dy) * 1.5 || Date.now() - s.t > 800) return;
+    document.getElementById(dx < 0 ? "lb-next" : "lb-prev").click();
+  }, { passive: true });
   document.addEventListener("keydown", (e) => {
     if (!xp.hidden) { if (e.key === "Escape") closeExport(); return; }
     if (lb.hidden) return;
@@ -442,7 +471,8 @@
   function renderMenu() {
     const raws = album.photos.filter(p => p.raw_name);
     // ZIP 裡修過的照片原圖和 _retouch.jpg 都有（伺服器 share_zip），張數和大小要算進去；修容版的大小用原圖估
-    const fixed = album.photos.filter(p => p.retouch || p.develop);
+    // 調色版做不出來的只有原圖（已經知道失敗的才扣：開過那張，或打包過一次）
+    const fixed = album.photos.filter(p => (p.retouch || p.develop) && !renderFailed(p));
     const jpgBytes = [...album.photos, ...fixed].reduce((s, p) => s + (p.bytes || 0), 0), rawBytes = raws.reduce((s, p) => s + (p.raw_bytes || 0), 0);
     const item = (label, fmt, n, bytes) => {
       const a = document.createElement("a");
@@ -517,8 +547,14 @@
       const link = document.createElement("a"); link.href = s.zip; link.setAttribute("download", "");
       const nodes = [];
       if (s.failed.length) {
+        for (const f of s.failed) {       // 記下來，下載選單的個數跟著扣
+          const p = album.photos.find(x => x.id === f.id);
+          if (p && p.develop) noteRender(p, { state: "failed", reason: f.reason, look: p.look });
+        }
         const span = document.createElement("span");
-        span.textContent = t("{n} 張調色版做不出來，ZIP 裡只有原檔：{names}", { n: s.failed.length, names: s.failed.map(f => f.filename).join(t("、")) });
+        const names = { n: s.failed.length, names: s.failed.map(f => f.filename).join(t("、")) };
+        // 有輸出設定時每張只有一個檔（原圖照設定裁、加框），不是「原檔」
+        span.textContent = isPlain(o) ? t("{n} 張調色版做不出來，ZIP 裡只有原檔：{names}", names) : t("{n} 張調色版做不出來，ZIP 裡這幾張沒有調色：{names}", names);
         nodes.push(span);
       }
       const again = link.cloneNode(); again.textContent = t("沒有開始下載？點這裡"); nodes.push(again);
@@ -572,5 +608,7 @@
   });
 
   fetch(api).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(a => { album = a; renderChips(); render(); renderMenu(); })
-    .catch(() => { main.innerHTML = `<div class="empty">${t("找不到這本相簿")}</div>`; });
+    .catch(() => {     // 頁面開著的時候連結被停掉：和 error.html 同一段話
+      main.innerHTML = `<div class="gone"><h1>${t("找不到這本相簿")}</h1><p>${t("這個連結不存在，或是已經停止分享。")}</p><p>${t("請確認網址有沒有貼完整，或請攝影師再傳一次連結。")}</p></div>`;
+    });
 })();

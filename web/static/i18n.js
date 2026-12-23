@@ -11,6 +11,9 @@ const I18N = {
     "下載第 {i}/{n} 批 {k}/{m}…": "Downloading batch {i}/{n}: {k}/{m}…",
     "存第 {i}/{n} 批（{m} 張）": "Save batch {i}/{n} ({m})",
     "{n} 張 JPG": "JPG: {n}", "已處理 {n} 張": "Done: {n}", "找不到這本相簿": "Album not found",
+    "這個連結不存在，或是已經停止分享。": "This link doesn't exist, or it is no longer shared.",
+    "請確認網址有沒有貼完整，或請攝影師再傳一次連結。": "Check that the whole address was pasted, or ask your photographer to send the link again.",
+    "{n} 張調色版做不出來，ZIP 裡這幾張沒有調色：{names}": "{n} color-edited versions couldn't be made. These photos in the ZIP are not color-edited: {names}",
     // 調色版（伺服器照 app 的調色算）
     "調色中…": "Applying color edits…", "排隊等候調色…": "Waiting in line for color edits…",
     "調色版做不出來，先顯示原圖": "Couldn't make the color-edited version. Showing the original.",
@@ -241,6 +244,9 @@ const I18N = {
     "下載第 {i}/{n} 批 {k}/{m}…": "バッチ {i}/{n} をダウンロード中 {k}/{m}…",
     "存第 {i}/{n} 批（{m} 張）": "バッチ {i}/{n} を保存({m} 枚)",
     "{n} 張 JPG": "JPG {n} 枚", "已處理 {n} 張": "{n} 枚を処理しました", "找不到這本相簿": "アルバムが見つかりません",
+    "這個連結不存在，或是已經停止分享。": "このリンクは存在しないか、共有が終了しています。",
+    "請確認網址有沒有貼完整，或請攝影師再傳一次連結。": "URL がすべて貼り付けられているか確認するか、撮影者にリンクをもう一度送ってもらってください。",
+    "{n} 張調色版做不出來，ZIP 裡這幾張沒有調色：{names}": "{n} 枚はカラー調整版を作成できませんでした。ZIP 内のこれらの写真はカラー調整されていません：{names}",
     // 調色版（伺服器照 app 的調色算）
     "調色中…": "カラー調整を適用中…", "排隊等候調色…": "カラー調整の順番待ち…",
     "調色版做不出來，先顯示原圖": "カラー調整版を作成できませんでした。元の写真を表示しています。",
@@ -477,4 +483,6 @@ function fileCount(n) {
   return `${n} 個`;
 }
 for (const el of document.querySelectorAll("[data-i18n]")) el.textContent = t(el.dataset.i18n);
+// 錯誤頁（error.html）：分頁標題也跟著語言
+if (document.documentElement.dataset.i18nTitle) document.title = `${t(document.documentElement.dataset.i18nTitle)} · ${document.title}`;
 for (const el of document.querySelectorAll("[data-i18n-label]")) el.setAttribute("aria-label", t(el.dataset.i18nLabel));

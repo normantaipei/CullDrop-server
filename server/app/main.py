@@ -3410,11 +3410,26 @@ def _page(title: str, description: str, og: str, lang: str) -> str:
                 .replace("{{SITE_NAME}}", html.escape(name)))
 
 
+def _gone_page(lang: str) -> HTMLResponse:
+    """相簿連結、個人連結不存在時的頁面（web/error.html，文字由 i18n.js 照 <html lang> 翻）。狀態碼維持 404"""
+    page = WEB_DIR / "error.html"
+    if not page.exists():
+        raise HTTPException(404, "沒有這本相簿")
+    text = (page.read_text(encoding="utf-8").replace("{{LANG}}", lang).replace("{{V}}", _static_version())
+            .replace("{{SITE_NAME}}", html.escape(site_name(lang))))
+    return HTMLResponse(text, status_code=404, headers={"Cache-Control": "no-store", "Vary": "Accept-Language"})
+
+
 @app.api_route("/a/{key}", methods=["GET", "HEAD"])
 def album_page(key: str, request: Request):
     lang = request_lang(request)
     with db() as con:
-        a, visible, title = share_view(con, key)
+        try:
+            a, visible, title = share_view(con, key)
+        except HTTPException as e:
+            if e.status_code != 404:
+                raise
+            return _gone_page(lang)      # 客戶開到不存在／已停止分享的連結：給頁面，不是 JSON（/api 的回應不變）
         n = con.execute("SELECT COUNT(*) FROM photos WHERE album_id=?", (a["id"],)).fetchone()[0] if visible is None else len(visible)
         cover = cover_photo(con, a["id"], visible)
         ver = og_ver_tag(og_version(con, a["id"], cover)) if cover else ""

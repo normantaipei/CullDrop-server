@@ -31,6 +31,10 @@ a { color: inherit; text-decoration: none; }
 .tile img { width: 100%; height: 100%; object-fit: cover; display: block; opacity: 0; transition: opacity .2s; }
 .tile img.ok { opacity: 1; }
 .empty, .loading { padding: 60px 20px; text-align: center; color: var(--ink-soft); }
+/* 連結不存在、已停止分享（error.html，和相簿讀不到時） */
+.gone { max-width: 440px; margin: 0 auto; padding: 72px 24px; text-align: center; color: var(--ink-soft); font-size: 15px; line-height: 1.7; }
+.gone h1 { margin: 0 0 14px; font-size: 22px; line-height: 1.3; color: var(--ink); }
+.gone p { margin: 0 0 6px; text-wrap: balance; }
 .lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.95); z-index: 20; display: flex; align-items: center; justify-content: center; }
 .lightbox[hidden] { display: none; }
 .lightbox img { max-width: 100vw; max-height: calc(100vh - 56px); object-fit: contain; }
@@ -119,6 +123,12 @@ body.rt-open { overflow: hidden; }
 .rt-chip:disabled { opacity: 0.4; cursor: default; }
 .rt-tabs { display: flex; flex: none; padding: 0 8px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
 .rt-tabs::-webkit-scrollbar { display: none; }
+/* 分頁排不下時，還能捲的那一側有一道亮邊；捲到底就被跟著內容走的底色蓋掉 */
+.rt-tabs { --hint: color-mix(in srgb, var(--ink) 30%, transparent);
+  background: linear-gradient(to right, var(--bg) 40%, transparent) left / 28px 100% no-repeat local, linear-gradient(to left, var(--bg) 40%, transparent) right / 28px 100% no-repeat local,
+    linear-gradient(to right, var(--hint), transparent) left / 12px 100% no-repeat scroll, linear-gradient(to left, var(--hint), transparent) right / 12px 100% no-repeat scroll; }
+/* 面板在側邊（平板、桌機）時 340 寬排不完九個中文分頁，最後的「身體」會被切掉：面板放寬到 380、分頁間距收一點 */
+@media (min-width: 761px) { .rt-panel { width: 380px; } .rt-tabs button { padding-left: 4px; padding-right: 4px; } }
 .rt-tabs button { position: relative; flex: 1 0 auto; padding: 11px 6px 9px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--ink-soft); font: inherit; font-size: 13px; font-weight: 600; white-space: nowrap; cursor: pointer; }
 .rt-tabs button.on { color: var(--ink); border-bottom-color: var(--ink); }
 .rt-tabs em { position: absolute; top: 3px; right: 0; min-width: 12px; color: var(--star); font-size: 10px; font-style: normal; font-weight: 600; }
