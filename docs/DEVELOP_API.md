@@ -46,6 +46,7 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 打包也可以帶輸出設定（見下一節）：`POST /api/share/{key}/export?min_stars=0&src=edit&size=fb&aspect=4x5&frame=bar`。
 有設定時 zip 裡每張只放一個檔（`src=edit`：調色版 → 修容版 → 原圖；`src=orig`：原圖），照設定裁、加框、縮。來源是調色版或修容版叫 `<原檔名>_edit.jpg`；來源是原圖（沒編輯過、或調色版做不出來）維持原檔名，免得把算圖失敗的當成調色版。設定不同就是不同的 `job`。
+設定都是預設時看 `src`：`src=orig` 的 zip 只有原檔（上傳的那個檔，不重新壓縮；不排調色版，`edited` 是 0）；不帶 `src` 或 `src=edit` 是上面說的原檔 + 編輯版。以前 `src=orig` 在這時會被忽略，選了原圖還是拿到編輯版。
 
 ## 下載前的輸出設定（裁切比例、相機資訊邊框、FB 優化輸出）
 
