@@ -27,6 +27,8 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 - `tag`：這一份調色版的版本標記，`v<管線版本>`，有照 app 的預覽校正過再加 `m`（例 `v2m`）。`urls` 和相簿 JSON 的 `render_v` 都帶著它（`?v=`）：
   預覽比調色版晚到時標記會變，沒校正的那一份（和瀏覽器快取的）不會再被用到，`state` 回到 `none`，下次要的時候重做。
 - 返圖頁：有 app 預覽的照片，大圖直接顯示預覽（app 算的，顏色一定對，也不用等）；伺服器的調色版只給下載用。沒有預覽的照片大圖才用調色版。
+- **只算最新的**：同一張照片連續存很多次、每次都要求算圖，輪到時已經不是現在這份編輯的就跳過（`state` 回到 `none`）。
+  例外是還沒完成的打包要用的那一版：照樣會算，但排在大家正在等的後面（每算 4 張現在的就輪到一張，不會一直等不到）。
 - `reason`（failed 時）：`source_missing`（原圖不見了）`too_large` `out_of_memory` `decode_failed` `render_failed`。失敗記錄留 1 小時，之後 GET 會回 `none`，可以再 POST。
 
 ## 圖檔
@@ -39,6 +41,7 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 
 1. `POST /api/share/{key}/export?min_stars=0` → `{"job", "state", "total", "done", "pending", "edited", "failed", "zip"}`，同時把需要的調色版排隊。照片和編輯一樣 = 同一個 `job`（可以重複 POST）。
 2. `GET /api/share/{key}/export/{job}` 輪詢，`state` 從 `rendering` 到 `done`。`failed: [{"id","filename","reason"}]` 列出做不出來的，不會擋住打包。
+   打包途中照片被刪掉：那張算在 `failed`（`source_missing`），zip 裡沒有它，其他照常。
 3. `done` 後 `GET /api/share/{key}/export/{job}/zip`（還沒好回 409「打包還沒準備好」；不認得的 job 404「沒有這個打包工作」）。
    zip 內：每張原檔 + 有調色的 `<原檔名>_edit.jpg`（失敗的只有原檔）+ 只有修容沒調色的 `<原檔名>_retouch.jpg`。
 
@@ -97,7 +100,8 @@ app 存的調色配方（`/api/share/{key}/develop/{photo_id}`），伺服器照
 | `CULLDROP_RENDER_CACHE_DAYS` | 30 | 已經用不到的調色版（編輯改過、管線改版、補上校正之前的那一份）超過這麼久沒人拿就刪 |
 
 調色版是成品、不是隨時可以丟的快取：**現在這份編輯的調色版一直留著**，不會因為太久沒人看或總量太大被刪（除非自己設了上限）。
-照片刪掉、編輯改掉，它才跟著走。打包工作記錄留 24 小時。快取的 key 是 `photo + album + look + tag（管線版本、有沒有校正）`，管線（`server/app/develop.py` 的 `VERSION`）改了就整批重算。
+照片刪掉、編輯改掉，它才跟著走。刪照片或相簿時，它在 `render/`、`render/shaped/`、`retouch/` 的檔案當場一起刪（正在算的，算完就刪）；
+同一張照片在別的相簿裡的檔案不動。定期清理會再掃一次，漏掉的和過期的失敗記錄（`.err`）也清掉。打包工作記錄留 24 小時。快取的 key 是 `photo + album + look + tag（管線版本、有沒有校正）`，管線（`server/app/develop.py` 的 `VERSION`）改了就整批重算。
 
 ## 和 app 的差距（回歸測試）
 
