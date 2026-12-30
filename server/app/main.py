@@ -26,6 +26,7 @@ Culldrop 伺服器：一台伺服器、多本相簿。
                            瀏覽器找臉用的模型（MediaPipe，約 45MB）第一次有人開修容時由伺服器下載到 <資料目錄>/vendor，伺服器要能連外網
 """
 
+import asyncio
 import fcntl
 import hashlib
 import hmac
@@ -35,7 +36,6 @@ import ipaddress
 import json
 import math
 import os
-import queue
 import re
 import secrets
 import shutil
@@ -45,6 +45,7 @@ import threading
 import time
 import urllib.request
 import zipfile
+from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Optional
@@ -922,8 +923,17 @@ def _h(headers, name: str) -> str:
         return v
 
 
+FILENAME_STEM = 190        # 主檔名最長幾個字
+
+
 def safe_filename(name: str) -> str:
+    """去掉路徑，太長就截短。截短的是主檔名、副檔名留著：檔名只是標籤，不該因為它太長就不收這張照片
+    （連副檔名一起截掉會變成「只收 JPG 與 RAW」，app 收到就不再重試）。
+    同一張的 JPG 和 RAW 主檔名一樣，截在同一個長度才配得起來"""
     name = os.path.basename(name.replace("\\", "/")).strip()
+    stem, dot, ext = name.rpartition(".")
+    if stem and len(stem) > FILENAME_STEM and len(ext) <= 9:
+        return stem[:FILENAME_STEM].rstrip() + dot + ext
     return name[:200]
 
 
@@ -946,6 +956,105 @@ def cleanup_stale_uploads(con):
     for r in con.execute("SELECT id FROM uploads WHERE finished_at IS NULL AND updated_at < ?", (cutoff,)).fetchall():
         _unlink(upload_tmp(r["id"]))
         con.execute("DELETE FROM uploads WHERE id=?", (r["id"],))
+    for p in (DATA_DIR / "tmp" / "uploads").glob("*.lock"):      # 正常會自己刪掉，留下來的是程序當掉時的
+        try:
+            if p.stat().st_mtime < cutoff:
+                _unlink(p)
+        except OSError:
+            pass
+
+
+# 同一個 upload id 同時只能有一個請求在寫。手機斷線重送時，舊的請求可能還沒結束、新的就到了；
+# 兩個一起往同一個 .part 接，內容會變成兩份疊在一起，先收完的那個還會把檔案搬走，另一個就撲空。
+# 用檔案鎖（跨 uvicorn worker 也有效），後到的等前一個做完再看要從哪裡接。
+UPLOAD_LOCK_WAIT = 20      # 後到的最多等幾秒，等不到就回 409 和目前收到的位置（要比 app 的逾時 120 秒短很多）
+UPLOAD_IDLE_YIELD = 5      # 正在收的這個請求幾秒沒收到資料、又有人在等，就讓給後到的（換網路時舊連線不會馬上斷）
+
+
+def upload_lock_path(upload_id: str) -> Path:
+    return DATA_DIR / "tmp" / "uploads" / f"{upload_id}.lock"
+
+
+def upload_have(upload_id: str) -> int:
+    try:
+        return upload_tmp(upload_id).stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+@asynccontextmanager
+async def _upload_turn(upload_id: str):
+    """輪到這個請求寫 <id>.part 時給 True；等太久給 False。等的時候會更新鎖檔的時間，讓正在寫的那個知道有人在等"""
+    path = upload_lock_path(upload_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + UPLOAD_LOCK_WAIT
+    f = None
+    try:
+        while True:
+            f = f or open(path, "a")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if time.monotonic() > deadline:
+                    yield False
+                    return
+                try:
+                    os.utime(path)
+                except OSError:
+                    pass
+                await asyncio.sleep(0.05)
+                continue
+            try:
+                if os.path.samestat(os.fstat(f.fileno()), os.stat(path)):
+                    break
+            except FileNotFoundError:
+                pass
+            f.close()        # 前一個做完把鎖檔刪了，手上這個是舊的：重開
+            f = None
+        try:
+            yield True
+        finally:
+            _unlink(path)    # 還拿著鎖的時候刪，等的人會發現檔案換了
+    finally:
+        if f:
+            f.close()
+
+
+def _upload_conflict(request: Request, offset: int):
+    """409：app 會照 Upload-Offset 接著傳（沒有這個標頭會被當成 0）"""
+    return JSONResponse({"detail": i18n.tr("請從 Upload-Offset 繼續", request_lang(request)), "offset": offset}, status_code=409,
+                        headers={"Upload-Offset": str(offset)})
+
+
+async def _receive_body(request: Request, f, want: int, lock: Path) -> tuple:
+    """把內容接到 f 後面，最多 want bytes。回傳 (收到幾 bytes, 怎麼結束的)：
+    "end" 內容收完了、"gone" 對方斷線、"yield" 太久沒資料而且有另一個請求在等"""
+    got, last = 0, time.time()
+    task = None
+    try:
+        while got < want:
+            task = task or asyncio.ensure_future(request.receive())
+            done, _ = await asyncio.wait({task}, timeout=1)
+            if not done:
+                try:
+                    waiting = time.time() - lock.stat().st_mtime < 2
+                except OSError:
+                    waiting = False
+                if waiting and time.time() - last > UPLOAD_IDLE_YIELD:
+                    return got, "yield"
+                continue
+            message, task, last = task.result(), None, time.time()
+            if message["type"] == "http.disconnect":
+                return got, "gone"
+            chunk = message.get("body", b"")[: want - got]
+            f.write(chunk)
+            got += len(chunk)
+            if not message.get("more_body", False):
+                break
+        return got, "end"
+    finally:
+        if task:
+            task.cancel()
 
 
 @app.api_route("/api/uploads/{upload_id}", methods=["HEAD"])
@@ -955,7 +1064,10 @@ def upload_status(upload_id: str, request: Request, authorization: Optional[str]
         row = con.execute("SELECT * FROM uploads WHERE id=?", (upload_id,)).fetchone()
     if not row or row["device"] != device:
         return Response(status_code=404)
-    return Response(status_code=200, headers=_offset_headers(row))
+    headers = _offset_headers(row)
+    if not row["finished_at"]:       # 傳到一半：資料庫裡的數字是上一段收完時記的，磁碟上的檔案大小才是現在收到哪
+        headers["Upload-Offset"] = str(min(upload_have(upload_id), row["total"]))
+    return Response(status_code=200, headers=headers)
 
 
 def _parse_range(h: str, total_hint: Optional[int]):
@@ -975,6 +1087,15 @@ async def upload_chunk(upload_id: str, request: Request, authorization: Optional
     if not UPLOAD_ID_RE.match(upload_id):
         raise HTTPException(400, "upload id 格式錯誤")
     start, end, total = _parse_range(content_range, None)
+    async with _upload_turn(upload_id) as mine:
+        if mine:
+            return await _upload_locked(upload_id, request, device, start, end, total)
+    # 前一個請求還在收：告訴手機現在收到哪。最多回到倒數第二個 byte，回到底會被 app 當成要從頭重傳
+    return _upload_conflict(request, min(upload_have(upload_id), total - 1))
+
+
+async def _upload_locked(upload_id: str, request: Request, device: str, start: int, end: int, total: int):
+    """收一段。呼叫的人要先拿到這個 upload id 的鎖"""
     h = request.headers
     with db() as con:
         row = con.execute("SELECT * FROM uploads WHERE id=?", (upload_id,)).fetchone()
@@ -1020,27 +1141,24 @@ async def upload_chunk(upload_id: str, request: Request, authorization: Optional
     if total != row["total"]:
         raise HTTPException(400, "檔案大小和一開始的不一樣")
     tmp = upload_tmp(upload_id)
-    have = tmp.stat().st_size if tmp.exists() else 0
+    have = upload_have(upload_id)
+    if have > total:       # 比整個檔案還大：舊版兩個請求一起寫留下來的，內容不能用，從頭收
+        _unlink(tmp)
+        have = 0
     if have != row["received"]:
         with db() as con:
             con.execute("UPDATE uploads SET received=? WHERE id=?", (have, upload_id))
+    if have == total:      # 上次收齊了，但還沒登記進相簿程序就停了：不用再收，直接完成
+        return finalize_upload(row, tmp)
     if start != have:
-        return JSONResponse({"detail": i18n.tr("請從 Upload-Offset 繼續", request_lang(request)), "offset": have}, status_code=409,
-                            headers={"Upload-Offset": str(have)})
+        return _upload_conflict(request, have)
     want = end - start + 1
-    got = 0
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    with open(tmp, "ab") as f:
-        async for chunk in request.stream():
-            if got + len(chunk) > want:
-                chunk = chunk[: want - got]
-            f.write(chunk)
-            got += len(chunk)
-            if got >= want:
-                break
-        f.flush()
+    with open(tmp, "ab", buffering=0) as f:      # 不留在緩衝區：HEAD 看檔案大小就知道收到哪
+        got, ending = await _receive_body(request, f, want, upload_lock_path(upload_id))
         os.fsync(f.fileno())
-    if got != want:
+    if got != want and ending == "end":
+        # 連線好好的，內容卻比宣告的短：這一段的內容不可信，退回去重收。斷線的不一樣，收到的都是對的，留著接下去
         with open(tmp, "r+b") as f:
             f.truncate(have)
         raise HTTPException(400, f"這一段只收到 {got}/{want} bytes", headers={"Upload-Offset": str(have)})
@@ -1048,6 +1166,11 @@ async def upload_chunk(upload_id: str, request: Request, authorization: Optional
     with db() as con:
         con.execute("UPDATE uploads SET received=?, updated_at=? WHERE id=?", (received, time.time(), upload_id))
         row = con.execute("SELECT * FROM uploads WHERE id=?", (upload_id,)).fetchone()
+    if not row:            # 收到一半，這本相簿被刪了
+        _unlink(tmp)
+        raise HTTPException(409, "沒看過這個上傳，請從 0 開始", headers={"Upload-Offset": "0"})
+    if got != want:        # 斷線（回應沒有人收得到），或讓給後到的請求
+        return _upload_conflict(request, received)
     if received < total:
         return JSONResponse({"complete": False, "offset": received}, headers=_offset_headers(row))
     return finalize_upload(row, tmp)
@@ -1086,7 +1209,10 @@ def finalize_upload(row, tmp: Path) -> dict:
                 raise ValueError(im.format)
             im.verify()
     except Exception as e:
-        _reject(row, tmp, 415, f"只接受 JPEG（{e}）")
+        # 只把認得的格式名（PNG、HEIF…）回給對方；PIL 的例外文字會帶伺服器上的暫存檔路徑，不能外露
+        fmt = str(e) if isinstance(e, ValueError) and re.fullmatch(r"[A-Z0-9]{2,12}", str(e)) else None
+        print(f"upload {row['id']}: not a JPEG: {e}", flush=True)
+        _reject(row, tmp, 415, f"只接受 JPEG（{fmt}）" if fmt else "只接受 JPEG")
 
     sha = sha256_path(tmp)
     size = tmp.stat().st_size
@@ -1109,7 +1235,8 @@ def finalize_upload(row, tmp: Path) -> dict:
             for og in og_path(sha).parent.glob(f"{sha}_og*.jpg"):     # 連結預覽圖（每個版本一張）
                 _unlink(og)
             _unlink(dest)
-        _reject(row, tmp, 400, f"無法讀取圖片：{e}")
+        print(f"upload {row['id']}: can't decode: {e}", flush=True)    # 細節只留在伺服器的 log，不回給對方
+        _reject(row, tmp, 400, "無法讀取圖片，檔案可能不完整")
 
     now = time.time()
     with db() as con:
@@ -1517,7 +1644,40 @@ def manage_delete_faces(request: Request, authorization: Optional[str] = Header(
     return {"removed": n}
 
 
+# 某一本相簿裡某一張照片算出來的檔案，檔名都是 <photo_id>_<album_id>_…，放在這幾個資料夾的 <photo_id 前兩碼>/ 底下
+PHOTO_FILE_RE = re.compile(r"^([0-9a-f]{64})_(\d+)_")
+
+
+def photo_file_roots() -> tuple:
+    return DATA_DIR / "looks", DATA_DIR / "retouch", render_dir(), render_dir() / "shaped"
+
+
+def photo_files_forget(album_id: int, photo_ids) -> bool:
+    """這幾張如果已經不在這本相簿裡，把算出來的檔案（預覽、修容、調色版、照輸出設定做的、失敗和排隊的記號）全部刪掉。
+    回傳有沒有哪一張不在了。
+
+    刪照片的時候可能正好有人在算這一張，算完會再寫檔。所以兩邊都呼叫：刪的那邊在交易 commit 之後，
+    寫檔的那邊在寫完之後。不管誰先誰後，後做的那個一定看得到照片不在、也看得到檔案。
+    還在相簿裡的不動；同一張照片在別本相簿的檔名不一樣，也不會碰到。"""
+    ids = list(dict.fromkeys(photo_ids))
+    with db() as con:
+        gone = [i for i in ids if not con.execute("SELECT 1 FROM photos WHERE album_id=? AND photo_id=? LIMIT 1", (album_id, i)).fetchone()]
+    for i in gone:
+        for root in photo_file_roots():
+            folder = root / i[:2]
+            for p in folder.glob(f"{i}_{album_id}_*") if folder.is_dir() else ():
+                _unlink(p)
+    return bool(gone)
+
+
+def still_here(album_id: int, photo_id: str):
+    """寫完檔之後呼叫：照片在這段時間被刪了就把剛寫的清掉，回 404"""
+    if photo_files_forget(album_id, [photo_id]):
+        raise HTTPException(404, "沒有這張照片")
+
+
 def delete_photo_rows(con, album_id: int, rows) -> int:
+    """刪資料列和原檔。呼叫的人在 commit 之後要再呼叫 photo_files_forget 清掉算出來的檔案"""
     deleted = 0
     for r in rows:
         pk, photo_id, raw_sha, raw_name = r["id"], r["photo_id"], r["raw_sha"], r["raw_name"]
@@ -1526,8 +1686,6 @@ def delete_photo_rows(con, album_id: int, rows) -> int:
         con.execute("DELETE FROM retouch_heads WHERE album_id=? AND photo_id=?", (album_id, photo_id))
         con.execute("DELETE FROM develop_commits WHERE album_id=? AND photo_id=?", (album_id, photo_id))
         con.execute("DELETE FROM retouch_landmarks WHERE album_id=? AND photo_id=?", (album_id, photo_id))
-        retouch_forget(album_id, photo_id)
-        look_forget(album_id, photo_id)
         deleted += 1
         # 還沒備份就刪的不用備了；已經在 NAS 的留著
         slug = con.execute("SELECT slug FROM albums WHERE id=?", (album_id,)).fetchone()["slug"]
@@ -1573,6 +1731,7 @@ def manage_delete_photos(slug: str, body: DeleteIn, request: Request, authorizat
                 uniq.append(r)
         n = delete_photo_rows(con, a["id"], uniq)
         remaining = con.execute("SELECT COUNT(*) FROM photos WHERE album_id=?", (a["id"],)).fetchone()[0]
+    photo_files_forget(a["id"], [r["photo_id"] for r in uniq])
     return {"deleted": n, "remaining": remaining, "deleted_ids": [r["photo_id"] for r in uniq]}
 
 
@@ -1680,6 +1839,7 @@ def manage_delete_album(slug: str, request: Request, authorization: Optional[str
         con.execute("DELETE FROM raw_pending WHERE album=?", (slug,))
         con.execute("DELETE FROM uploads WHERE album=? AND finished_at IS NULL", (slug,))
         con.execute("DELETE FROM albums WHERE id=?", (a["id"],))
+    photo_files_forget(a["id"], [r["photo_id"] for r in rows])
     return {"deleted_photos": n, "album_removed": True}
 
 
@@ -1894,7 +2054,38 @@ BACKFILL_GRACE = 120                # 剛存的調色先等 app 的預覽傳上�
 RENDER_ERR_HOURS = 1                # 失敗紀錄留多久（過了再要就重做）
 EXPORT_KEEP_HOURS = 24              # 打包工作留多久
 RENDER_KINDS = {"o": 0, "p": PREVIEW_EDGE}
-_render_q: "queue.Queue" = queue.Queue()
+RENDER_LATER_EVERY = 4              # 每算幾張現在用的版本，就讓一張舊版本（只有打包工作還要的）插進來
+
+
+class RenderQueue:
+    """排隊等算的。現在用的版本先算；打包工作要的舊版本排後面，但每 RENDER_LATER_EVERY 張會輪到一張，不會一直等不到"""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.now, self.later = deque(), deque()
+        self.streak = 0              # 上一張舊版本之後，連續算了幾張現在用的
+
+    def put(self, item, later: bool = False):
+        with self.cond:
+            (self.later if later else self.now).append(item)
+            self.cond.notify()
+
+    def get(self) -> tuple:
+        """回傳 (排隊的東西, 是不是從後面那一排拿的)"""
+        with self.cond:
+            while not self.now and not self.later:
+                self.cond.wait()
+            if self.later and (not self.now or self.streak >= RENDER_LATER_EVERY):
+                self.streak = 0
+                return self.later.popleft(), True
+            return self.now.popleft(), False
+
+    def ran_current(self):
+        with self.cond:
+            self.streak += 1
+
+
+_render_q = RenderQueue()
 _render_threads: list = []
 _render_guard = threading.Lock()
 _render_swept = [0.0]
@@ -2019,7 +2210,7 @@ def _run_job(base: Path, done: Path, work):
                     work()
             finally:
                 _unlink(lock_path)
-    except FileNotFoundError:
+    except (FileNotFoundError, HTTPException):      # HTTPException：做修容輸出時照片被刪了（still_here）
         reason = "source_missing"
     except MemoryError:
         reason = "out_of_memory"
@@ -2037,6 +2228,9 @@ def _run_job(base: Path, done: Path, work):
         except OSError:
             pass
     _unlink(_sib(base, ".queued"))
+    m = PHOTO_FILE_RE.match(base.name)
+    if m:                    # 算的時候照片被刪了：剛寫出來的（成品或失敗記號）沒有人會再用到
+        photo_files_forget(int(m[2]), [m[1]])
     render_sweep()
 
 
@@ -2057,19 +2251,83 @@ def _render_work(album_id, photo_id, look, recipe, rtouch):
     return work
 
 
-def _render_loop():
-    while True:
-        job = _render_q.get()
+_export_wants: dict = {}      # 打包工作的檔名 → 它要的 {(album_id, photo_id, look 或修容紀錄)}；檔名是內容算出來的，不會變
+
+
+def _wanted_by_export(album_id: int, photo_id: str, version: str) -> bool:
+    now, seen, found = time.time(), set(), False
+    for p in (render_dir() / "jobs").glob("*.json"):
         try:
+            if now - p.stat().st_mtime > EXPORT_KEEP_HOURS * 3600:
+                continue
+            seen.add(p.name)
+            wants = _export_wants.get(p.name)
+            if wants is None:
+                data = json.loads(p.read_text())
+                wants = _export_wants[p.name] = {(data["album"], e["id"], e.get("look") or e.get("retouch")) for e in data["entries"]}
+            found = found or (album_id, photo_id, version) in wants
+        except FileNotFoundError:
+            continue
+    for name in [n for n in list(_export_wants) if n not in seen]:
+        _export_wants.pop(name, None)
+    return found
+
+
+def _render_wanted(album_id: int, photo_id: str, base: Path, look: Optional[str] = None, commit: Optional[str] = None) -> str:
+    """排到的時候這一份還要不要算："now" 是現在用的版本；"later" 舊版本，但有打包工作要；"drop" 沒有人會用到。
+    連續存很多次調色、每次都要求算的話，排隊的大部分是已經被蓋掉的版本，全部算完最新的那一版要等好幾分鐘"""
+    with db() as con:
+        if not con.execute("SELECT 1 FROM photos WHERE album_id=? AND photo_id=?", (album_id, photo_id)).fetchone():
+            return "drop"
+        head = con.execute("SELECT commit_id FROM retouch_heads WHERE album_id=? AND photo_id=? AND active=1", (album_id, photo_id)).fetchone()
+        dev = con.execute("SELECT id, recipe FROM develop_commits WHERE album_id=? AND photo_id=? ORDER BY seq DESC LIMIT 1",
+                          (album_id, photo_id)).fetchone() if look else None
+    head = head["commit_id"] if head and RETOUCH else ""
+    if look:
+        if render_base(album_id, photo_id, look).name != base.name:     # 排隊的時候預覽或 app 的成品傳上來了：這個檔名不會再被用到
+            return "drop"
+        if dev and develop_edits(dev["recipe"]) and look_id(dev["id"], head) == look:
+            return "now"
+    elif head == commit:
+        return "now"
+    return "later" if _wanted_by_export(album_id, photo_id, look or commit) else "drop"
+
+
+def _render_loop():
+    def check(wanted) -> str:
+        try:
+            return wanted()
+        except Exception as e:           # 查不出來就照算，不要因此漏掉
+            print(f"render: {e!r}", flush=True)
+            return "now"
+
+    while True:
+        item, second = _render_q.get()
+        base, job, wanted = item
+        try:
+            want = check(wanted)
+            if want == "drop":
+                _unlink(_sib(base, ".queued"))
+                # 刪記號之前，可能正好有人又要這一份（還原修容、開打包），看到記號以為排著就沒再排：刪完再看一次
+                want = check(wanted)
+                if want == "drop":
+                    continue
+                _sib(base, ".queued").write_text(str(os.getpid()))
+            if want == "later" and not second:
+                _render_q.put(item, later=True)
+                continue
+            if want == "now":
+                _render_q.ran_current()
             job()
         except Exception as e:
             print(f"render: {e!r}", flush=True)
 
 
-def _enqueue(base: Path, job):
+def _enqueue(base: Path, job, wanted):
+    """wanted()：輪到的時候才問還要不要算（見 _render_wanted）"""
     base.parent.mkdir(parents=True, exist_ok=True)
     _sib(base, ".queued").write_text(str(os.getpid()))
-    _render_q.put(job)
+    _render_q.put((base, job, wanted))
     with _render_guard:
         while len(_render_threads) < RENDER_WORKERS:
             t = threading.Thread(target=_render_loop, daemon=True, name="render")
@@ -2087,7 +2345,8 @@ def render_enqueue(album_id: int, photo_id: str, info: dict, retry: bool = False
         return
     rtouch = (info["retouch"], info["retouch_state"]) if info.get("retouch") else None
     done = render_path(album_id, photo_id, look, "o")
-    _enqueue(base, lambda: _run_job(base, done, _render_work(album_id, photo_id, look, info["recipe"], rtouch)))
+    work = _render_work(album_id, photo_id, look, info["recipe"], rtouch)      # 檔名在排隊的當下就決定，和 base、done 是同一份
+    _enqueue(base, lambda: _run_job(base, done, work), lambda: _render_wanted(album_id, photo_id, base, look=look))
 
 
 # ---------- 背景補算 ----------
@@ -2186,7 +2445,8 @@ def backfill_once(grace: float = BACKFILL_GRACE, limit: Optional[int] = None, wa
         if not now or now["look"] != info["look"] or render_state(album_id, photo_id, info["look"])[0] != "none":
             continue
         st = backfill_one(album_id, photo_id, now)
-        out["done" if st == "done" else "failed"] += 1
+        if st in ("done", "failed"):        # 算到一半照片被刪的不算失敗
+            out[st] += 1
     return out
 
 
@@ -2214,6 +2474,7 @@ def backfill_worker():
             if note and note != said:
                 print(f"backfill: {note}", flush=True)
             said = note if r["blocked"] else None
+            render_sweep()                  # 沒有人要求算圖的時候也要定期清（自己會看間隔）
         except Exception as e:
             print(f"backfill: {e!r}", flush=True)
         time.sleep(RENDER_BACKFILL)
@@ -2223,7 +2484,9 @@ def retouch_enqueue(album_id: int, photo_id: str, commit: str, state: dict):
     o = retouch_path(album_id, photo_id, commit, "o")
     if retouch_state_file(album_id, photo_id, commit)[0] != "none":
         return
-    _enqueue(o.with_suffix(""), lambda: _run_job(o.with_suffix(""), o, lambda: retouch_files(album_id, photo_id, commit, state)))
+    base = o.with_suffix("")
+    _enqueue(base, lambda: _run_job(base, o, lambda: retouch_files(album_id, photo_id, commit, state)),
+             lambda: _render_wanted(album_id, photo_id, base, commit=commit))
 
 
 def render_infos(con, album_id: int) -> dict:
@@ -2316,6 +2579,37 @@ def render_current() -> Optional[set]:
         return None
 
 
+def photo_files_sweep():
+    """定期清：照片已經刪掉的檔案（舊版刪照片時漏掉的、程序當掉沒清到的）、過期的失敗記號、當掉時留下的記號和暫存檔。
+    先列檔案再查資料庫：列的時候在、查的時候照片不在，才算沒人要。查不出來就什麼都不刪；檔名不認得的不碰"""
+    now, found = time.time(), []
+    for root in photo_file_roots():
+        for p in root.glob("[0-9a-f][0-9a-f]/*") if root.is_dir() else ():
+            m = PHOTO_FILE_RE.match(p.name)
+            if m:
+                found.append((p, m[1], int(m[2])))
+    try:
+        with db() as con:
+            present = {(r["photo_id"], r["album_id"]) for r in con.execute("SELECT photo_id, album_id FROM photos")}
+    except Exception as e:
+        print(f"render sweep: {e!r}", flush=True)
+        return
+    gone: dict = {}
+    for p, photo_id, album_id in found:
+        if (photo_id, album_id) not in present:
+            gone.setdefault(album_id, set()).add(photo_id)
+            continue
+        try:
+            age = now - p.stat().st_mtime
+        except OSError:
+            continue
+        if ((p.suffix == ".err" and age > RENDER_ERR_HOURS * 3600) or (p.suffix in (".tmp", ".up", ".lock") and age > 86400)
+                or (p.suffix == ".queued" and age > 60 and not _pid_alive(p))):
+            _unlink(p)
+    for album_id, ids in gone.items():
+        photo_files_forget(album_id, ids)
+
+
 def render_sweep(force: bool = False):
     """清理調色版。現在這份編輯的調色版是成品，一直留著；已經用不到的（編輯改過、管線改版、補上校正之前的那一份）
     超過 RENDER_CACHE_DAYS 沒人拿就刪。有設 RENDER_CACHE_BYTES 才看總量：超過就刪到 90%，先刪用不到的，再從最久沒用的刪。
@@ -2324,6 +2618,7 @@ def render_sweep(force: bool = False):
     if not force and now - _render_swept[0] < 600:
         return
     _render_swept[0] = now
+    photo_files_sweep()
     root = render_dir()
     if not root.is_dir():
         return
@@ -2365,6 +2660,8 @@ def export_path(job: str) -> Path:
 def export_ensure(album_id: int, data: dict):
     """還沒做也沒在排隊的（重開機、快取被清掉）補排"""
     for e in data["entries"]:
+        if e.get("gone"):
+            continue
         if e.get("look"):
             render_enqueue(album_id, e["id"], e)
         elif e.get("retouch"):
@@ -2374,7 +2671,9 @@ def export_ensure(album_id: int, data: dict):
 def export_json(key: str, job: str, album_id: int, data: dict) -> dict:
     done, pending, failed, edited = 0, 0, [], 0
     for e in data["entries"]:
-        if e.get("look"):
+        if e.get("gone"):
+            st, reason = "failed", "source_missing"
+        elif e.get("look"):
             st, reason = render_state(album_id, e["id"], e["look"])
         elif e.get("retouch"):
             st, reason = retouch_state_file(album_id, e["id"], e["retouch"])
@@ -2404,6 +2703,10 @@ def _export_load(con, key: str, job: str):
     # 人物連結只看得到自己的照片：別的連結（整本相簿）開的工作 id 不能拿來查進度或下載
     if visible is not None and any(e["id"] not in visible for e in data["entries"]):
         raise HTTPException(404, "沒有這個打包工作")
+    # 開了打包之後才被刪的照片：算不出來、檔案也清掉了，記成失敗，不然會一直補排，進度永遠到不了
+    present = {r["photo_id"] for r in con.execute("SELECT photo_id FROM photos WHERE album_id=?", (a["id"],))}
+    for e in data["entries"]:
+        e["gone"] = e["id"] not in present
     return a, title, data
 
 
@@ -2466,6 +2769,8 @@ def export_zip(key: str, job: str):
         seen.add(name)
     opts = _shape_opts(data.get("shape"))
     for e in data["entries"]:
+        if e.get("gone"):
+            continue
         if opts:
             # 有輸出設定：每張一個檔（編輯後的做好了就用它，做不出來用原圖），打包到這張時才裁、加框、縮
             if e.get("look") and render_path(a["id"], e["id"], e["look"], "o").exists():
@@ -2554,12 +2859,17 @@ def shaped_file(album_id: int, photo_id: str, source: Path, src_tag: str, opts: 
             pass
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
-    with _shape_slot(opts):
-        if not out.exists():
-            data = shaping.shape(source, opts, shaping.ShotInfo.read(original_path(photo_id)))
-            tmp = _sib(out, f".{secrets.token_hex(4)}.tmp")
-            tmp.write_bytes(data)
-            os.replace(tmp, out)
+    try:
+        with _shape_slot(opts):
+            if not out.exists():
+                data = shaping.shape(source, opts, shaping.ShotInfo.read(original_path(photo_id)))
+                tmp = _sib(out, f".{secrets.token_hex(4)}.tmp")
+                tmp.write_bytes(data)
+                os.replace(tmp, out)
+    except FileNotFoundError:
+        still_here(album_id, photo_id)
+        raise
+    still_here(album_id, photo_id)
     return out
 
 
@@ -2784,14 +3094,19 @@ def retouch_files(album_id: int, photo_id: str, commit: str, state: dict) -> dic
         return paths
     paths["o"].parent.mkdir(parents=True, exist_ok=True)
     lock_path = paths["o"].with_suffix(".lock")
-    with _retouch_render, open(lock_path, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)       # 兩個 worker 不要同時做同一張
-        try:
-            if not paths["o"].exists():
-                retouch.render(original_path(photo_id), state, paths["o"],
-                               [(paths[k], RETOUCH_KINDS[k][1], RETOUCH_KINDS[k][2]) for k in ("p", "t", "s")])
-        finally:
-            _unlink(lock_path)
+    try:
+        with _retouch_render, open(lock_path, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)       # 兩個 worker 不要同時做同一張
+            try:
+                if not paths["o"].exists():
+                    retouch.render(original_path(photo_id), state, paths["o"],
+                                   [(paths[k], RETOUCH_KINDS[k][1], RETOUCH_KINDS[k][2]) for k in ("p", "t", "s")])
+            finally:
+                _unlink(lock_path)
+    except FileNotFoundError:
+        still_here(album_id, photo_id)
+        raise
+    still_here(album_id, photo_id)
     return paths
 
 
@@ -3136,13 +3451,11 @@ def look_path(album_id: int, photo_id: str, look: str, kind: str) -> Path:
     return DATA_DIR / "looks" / photo_id[:2] / f"{photo_id}_{album_id}_{look}_{kind}.{LOOK_KINDS[kind][0]}"
 
 
-def look_forget(album_id: int, photo_id: str, keep: str = ""):
+def look_forget(album_id: int, photo_id: str, keep: str):
+    """刪掉這張照片舊的預覽，只留 keep 那一份（整張照片刪掉時用 photo_files_forget）"""
     folder = DATA_DIR / "looks" / photo_id[:2]
     for p in folder.glob(f"{photo_id}_{album_id}_*") if folder.is_dir() else ():
-        if not keep or not p.name.startswith(f"{photo_id}_{album_id}_{keep}_"):
-            _unlink(p)
-    if not keep:   # 刪照片：伺服器算的調色版也一起清
-        for p in (render_dir() / photo_id[:2]).glob(f"{photo_id}_{album_id}_*"):
+        if not p.name.startswith(f"{photo_id}_{album_id}_{keep}_"):
             _unlink(p)
 
 
@@ -3208,6 +3521,7 @@ async def look_upload(key: str, photo_id: str, request: Request, develop: str = 
         except Exception:
             raise HTTPException(400, "預覽圖讀不出來")
         look_forget(a["id"], photo_id, keep=look)
+        still_here(a["id"], photo_id)
 
     await run_in_threadpool(save)
     return {"look": look}
@@ -3237,6 +3551,7 @@ async def final_upload(key: str, photo_id: str, request: Request, develop: str =
     dst = final_path(a["id"], photo_id, look)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f"{dst.name}.{secrets.token_hex(4)}.up")
+    ptmp = tmp.with_suffix(".tmp")
     size = 0
     try:
         with open(tmp, "wb") as f:           # 幾十 MB：邊收邊寫檔，不整份放記憶體
@@ -3254,7 +3569,6 @@ async def final_upload(key: str, photo_id: str, request: Request, develop: str =
                     im.draft("RGB", (PREVIEW_EDGE, PREVIEW_EDGE))     # 預覽用縮小解碼就好，不用把 6100 萬像素整張解開
                     small = ImageOps.exif_transpose(im).convert("RGB")
                     small.thumbnail((PREVIEW_EDGE, PREVIEW_EDGE), Image.LANCZOS)
-                    ptmp = _sib(final_path(a["id"], photo_id, look, "p"), ".tmp")
                     small.save(ptmp, "JPEG", quality=88)
             except HTTPException:
                 raise
@@ -3263,14 +3577,19 @@ async def final_upload(key: str, photo_id: str, request: Request, develop: str =
             # 收檔的這段時間編輯可能又改了：再對一次，不是現在這一份就不要
             _, dev2, cur2 = current()
             if dev2 != dev or cur2 != cur:
-                _unlink(ptmp)
                 raise HTTPException(409, "編輯已經有新的版本")
-            os.replace(ptmp, final_path(a["id"], photo_id, look, "p"))
-            os.replace(tmp, dst)             # o 最後換上：o 在就代表整份收好了
+            try:
+                os.replace(ptmp, final_path(a["id"], photo_id, look, "p"))
+                os.replace(tmp, dst)             # o 最後換上：o 在就代表整份收好了
+            except FileNotFoundError:            # 照片剛好在這時候被刪，暫存檔一起清掉了
+                still_here(a["id"], photo_id)
+                raise
+            still_here(a["id"], photo_id)
 
         await run_in_threadpool(save)
     finally:
         _unlink(tmp)
+        _unlink(ptmp)
     return {"look": look, "tag": FINAL_TAG, "bytes": size}
 
 
@@ -3298,19 +3617,20 @@ def develop_photo(con, key: str, photo_id: str):
     return a
 
 
+def develop_edits(text: str) -> bool:
+    """這份配方有沒有調東西（空的配方 = 還原成原圖）"""
+    try:
+        recipe = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(recipe, dict) and any(k not in ("version", "source") for k in recipe)
+
+
 def develop_heads(con, album_id: int) -> dict:
     """這本相簿裡現在有調色的照片 → 最新那一筆的 id（最新那一筆是空的配方就不算：還原成原圖了）。"""
     rows = con.execute("SELECT d.id, d.photo_id, d.recipe FROM develop_commits d JOIN (SELECT photo_id, MAX(seq) AS m FROM develop_commits "
                        "WHERE album_id=? GROUP BY photo_id) x ON d.photo_id=x.photo_id AND d.seq=x.m WHERE d.album_id=?", (album_id, album_id))
-    out = {}
-    for r in rows:
-        try:
-            recipe = json.loads(r["recipe"])
-        except ValueError:
-            continue
-        if isinstance(recipe, dict) and any(k not in ("version", "source") for k in recipe):
-            out[r["photo_id"]] = r["id"]
-    return out
+    return {r["photo_id"]: r["id"] for r in rows if develop_edits(r["recipe"])}
 
 
 def develop_active(con, album_id: int) -> set:
@@ -3414,6 +3734,8 @@ def retouch_media(key: str, commit: str, kind: str, photo_id: str):
         retouch_forget(a["id"], photo_id, keep=(head,))     # 舊的紀錄最多留一份輸出，不讓磁碟被翻舊帳塞滿
     try:
         paths = retouch_files(a["id"], photo_id, commit, state)
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(500, "修容輸出失敗")
     if kind == "o":

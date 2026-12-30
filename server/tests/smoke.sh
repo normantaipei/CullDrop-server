@@ -1011,6 +1011,7 @@ chk "$(curl -s -o /dev/null -w '%{http_code}' $RU)" 404 "and its history"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" $DU)" 404 "and its colour history"
 chk "$(ls $TMP/data/looks/*/ 2>/dev/null | grep -c .)" 0 "and its edited previews"
 chk "$(ls $TMP/data/render/[0-9a-f][0-9a-f]/ 2>/dev/null | grep -c .)" 0 "and the server-rendered edited versions"
+chk "$(ls $TMP/data/render/shaped/*/ 2>/dev/null | grep -c "${RP}_")" 0 "and the files made for download settings"
 
 echo "— QA 補測：沒帶 / 帶錯 token（每個寫入端點都要 401，錯誤訊息三種語言）"
 # 每個請求換一個來源 IP，免得前面的錯誤次數觸發封鎖（429）
@@ -1046,6 +1047,10 @@ chk "$(curl -s -X POST -H 'X-Forwarded-For: 10.9.8.4' -H 'Accept-Language: en' $
 chk "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "$T" $B/api/manage/backup-status)" 422 "with the token, a missing body is still 422"
 chk "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" "$B/api/manage/faces?since=abc")" 422 "with the token, a bad query is still 422"
 chk "$(curl -s -H "$T" -H "$JH" -d '{"shas":[]}' $B/api/manage/backup-status | j 'd["done"]')" "[]" "with the token and a body it works as before"
+# 內容是 JSON 但格式不對，沒帶和帶錯 token 都一樣
+for ep in "POST /api/manage/backup-status" "POST /api/manage/albums" "POST /api/albums" "PUT /api/manage/albums/cos_2026/people/p1" "PUT /api/manage/albums/cos_2026/face-tags" "PUT /api/manage/cameras"; do
+  chk "$(bad -X ${ep%% *} -H 'Content-Type: application/json' -d '[1]' "$B${ep#* }") $(bad -X ${ep%% *} -H 'Authorization: Bearer nope' -H 'Content-Type: application/json' -d '[1]' "$B${ep#* }")" "401 401" "no / wrong token with a malformed body: $ep"
+done
 chk "$(bad -H 'Authorization: Bearer devtokX' $B/api/manage/me)" 401 "token with extra char"
 chk "$(bad -H 'Authorization: Bearer devto' $B/api/manage/me)" 401 "token prefix only"
 chk "$(curl -s -H 'X-Forwarded-For: 10.9.8.1' -H 'Accept-Language: en' -H 'Authorization: Bearer nope' $B/api/manage/me | j 'd["detail"]')" "Wrong device token" "401 in English"
@@ -1107,6 +1112,10 @@ chk "$(echo $R | j 'd["duplicate"]')" True "same photo, new upload id → duplic
 chk "$(curl -s -H "$T" $B/api/manage/albums/qa_gap | j 'len(d["photos"])')" "$N0" "…no extra photo"
 chk "$(curl -s -H "$T" $B/api/manage/albums/qa_gap | j '[p["stars"] for p in d["photos"] if p["name"]=="Q2.JPG"]')" "[5]" "…new stars applied"
 chk "$(put $f aa$(printf '%038d' 9) qa_gap2 | j 'd["duplicate"]')" False "same photo into another album → a new photo there"
+echo "— 同時進行、中斷、做到一半刪除（complex_ops.py）"
+CXLAST=
+while IFS=$'\t' read -r got want msg; do chk "$got" "$want" "$msg"; CXLAST=$got; done < <(cd "$ROOT/server" && env CULLDROP_DATA=$TMP/data CULLDROP_DEVICE_TOKENS=iphone:devtok CULLDROP_RETOUCH=1 $PY tests/complex_ops.py $B devtok 2>$TMP/cx.err)
+chk "$CXLAST" finished "complex_ops.py ran to the end"; [ "$CXLAST" = finished ] || tail -n 15 $TMP/cx.err
 # 同時進行中的上傳上限（另一台裝置，不影響前面）
 for k in 1 2 3 4; do curl -s -o /dev/null -X PUT -H 'Authorization: Bearer tok2' -H 'Content-Range: bytes 0-0/10' -H 'X-SnapPipe-Album: qa_gap' -H "X-SnapPipe-Filename: p$k.jpg" --data-binary a $B/api/uploads/ab$(printf '%038d' $k); done
 chk "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Authorization: Bearer tok2' -H 'Content-Range: bytes 0-0/10' -H 'X-SnapPipe-Album: qa_gap' -H 'X-SnapPipe-Filename: p5.jpg' --data-binary a $B/api/uploads/ab$(printf '%038d' 5))" 429 "5th upload in flight → 429"
