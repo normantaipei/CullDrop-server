@@ -457,15 +457,36 @@
       key, photo, vendor: album.retouch.vendor,
       onChange: (commit) => {
         if ((photo.retouch || null) === commit) return;
+        const wasEdited = isEdited(photo);
         photo.retouch = commit;
         // 調色版做在修容後的圖上：修容換了，伺服器的 look 也換了，舊的調色版和 app 預覽都不能用
+        const couldPick = !!xpCtx && xpCtx.photos.some(p => p === photo ? wasEdited : isEdited(p));
         renders.delete(photo.id); delete photo.render_state; photo.render_ready = false; photo.look_ready = false;
+        if (unsaved.delete(photo)) showUnsaved();
+        // 存檔送出後人就離開的話，這裡會晚幾秒才叫到：客人可能在捲相簿、翻到別張、開著輸出面板，都不能打斷
+        const y = window.scrollY;
         render(); renderMenu();
-        const i = visible.indexOf(photo);
-        if (!lb.hidden && i >= 0) openLightbox(i);
+        if (window.scrollY !== y) window.scrollTo(0, y);
+        if (!lb.hidden && visible[cur] === photo) openLightbox(cur);
+        if (xpCtx && xpCtx.photos.includes(photo)) {
+          if (!xpCtx.photos.some(isEdited)) xpCtx.src = "orig";
+          else if (!couldPick) xpCtx.src = "edit";       // 剛剛還沒有「編輯後」可以選，不是他自己選原圖的
+          xpControlsRender(); xpPreview(0);
+        }
       },
+      onSaveFailed: ({ conflict }) => { unsaved.set(photo, conflict); showUnsaved(); },
     });
   };
+  // 離開修容面板之後才知道沒存成功的照片：提示浮在最上面（這時燈箱多半還開著），按 × 或那張重新存好才收掉
+  const unsaved = new Map(), unsavedEl = document.getElementById("unsaved"), unsavedText = document.getElementById("unsaved-text");
+  function showUnsaved() {
+    const names = (conflict) => [...unsaved].filter(([, c]) => c === conflict).map(([p]) => p.name).join(t("、"));
+    const failed = names(false), beaten = names(true);
+    unsavedText.textContent = [failed && t("{names} 的修容沒有存成功，請打開再修一次。", { names: failed }),
+      beaten && t("{names} 的修容沒有存進去：有人先改了同一張臉。請打開看現在的樣子再修。", { names: beaten })].filter(Boolean).join(" ");
+    unsavedEl.hidden = !unsaved.size;
+  }
+  document.getElementById("unsaved-close").onclick = () => { unsaved.clear(); showUnsaved(); };
   document.getElementById("lb-close").onclick = () => { lb.hidden = true; };
   document.getElementById("lb-prev").onclick = () => openLightbox((cur - 1 + visible.length) % visible.length);
   document.getElementById("lb-next").onclick = () => openLightbox((cur + 1) % visible.length);
@@ -562,8 +583,9 @@
     const mine = exp = {};
     notice.hidden = true; dlCancel.hidden = false; dlAll.textContent = t("準備打包…");
     try {
-      // 有選輸出設定：每張只放一個檔（編輯後或原圖），照設定裁、加框、縮
-      const post = (o) => fetch(`${api}/export?min_stars=0${isPlain(o) ? "" : `&src=${src}&${shapeQuery(o)}`}`, { method: "POST" });
+      // 有選輸出設定：每張只放一個檔（編輯後或原圖），照設定裁、加框、縮。
+      // 設定全是預設：「編輯後」不帶參數（原檔＋編輯版），「原圖」要講明，不然編輯版也會一起放進去
+      const post = (o) => fetch(`${api}/export?min_stars=0${isPlain(o) && src !== "orig" ? "" : `&src=${src}&${shapeQuery(o)}`}`, { method: "POST" });
       let r = await post(o);
       const reset = xpRejected(r, o);   // 伺服器不認得這組設定：用預設再送一次，不讓人卡在「再試一次」
       if (reset) { o = XP_DEFAULT; r = await post(o); }   // 後面的提示也照實際送出去的設定寫
