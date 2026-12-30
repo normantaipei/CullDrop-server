@@ -936,6 +936,22 @@ chk "$(curl -s $B/api/share/$RK/export/$EJ | j '(d["total"], d["edited"], d["fai
 curl -s -o $TMP/export.zip $B/api/share/$RK/export/$EJ/zip
 chk "$($PY -c "import zipfile; print(sorted(n.split('_')[-1] for n in zipfile.ZipFile('$TMP/export.zip').namelist()))")" "['RT01.JPG', 'edit.jpg']" "zip has the original and the edited version"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$RK/export/0000000000000000)" 404 "unknown export job → 404"
+# 選「原圖」、設定都是預設：只放原檔（以前 src 被忽略，會多一張 _edit.jpg）。photo id 就是原檔的 sha256
+PLAIN='size=original&aspect=original&frame=none&lens=1&date=1'
+zipls() { $PY -c "
+import zipfile, hashlib
+z = zipfile.ZipFile('$1'); print(sorted((n, hashlib.sha256(z.read(n)).hexdigest()) for n in z.namelist()))"; }
+OEJ=$(curl -s -X POST "$B/api/share/$RK/export?src=orig&$PLAIN" | j 'd["job"]')
+chk "$([ "${#OEJ}" = 16 ] && [ "$OEJ" != "$EJ" ] && echo diff)" diff "originals only is a different job from originals + edits"
+chk "$(curl -s $B/api/share/$RK/export/$OEJ | j '(d["state"], d["total"], d["edited"], d["pending"])')" "('done', 1, 0, 0)" "…ready at once, nothing to render"
+curl -s -o $TMP/orig.zip $B/api/share/$RK/export/$OEJ/zip
+chk "$(zipls $TMP/orig.zip)" "[('RT01.JPG', '$RP')]" "…and the zip has only the uploaded file, byte for byte"
+chk "$(curl -s -X POST "$B/api/share/$RK/export?src=edit&$PLAIN" | j 'd["job"]')" "$EJ" "src=edit with default settings is still originals + edits"
+OFJ=$(curl -s -X POST "$B/api/share/$RK/export?src=orig&frame=bar" | j 'd["job"]')
+waitdone $B/api/share/$RK/export/$OFJ 'd["state"]' >/dev/null; curl -s -o $TMP/origbar.zip $B/api/share/$RK/export/$OFJ/zip
+chk "$($PY -c "
+import zipfile, io; from PIL import Image
+z = zipfile.ZipFile('$TMP/origbar.zip'); print([(n, Image.open(io.BytesIO(z.read(n))).size) for n in z.namelist()])")" "[('RT01.JPG', (1200, 896))]" "src=orig with a frame is still one shaped file per photo"
 echo "— 下載前的輸出設定（shape）"
 SH="$B/shaped/$RK/$RP"
 dims() { $PY -c "import sys,io; from PIL import Image; im = Image.open(io.BytesIO(sys.stdin.buffer.read())); print(im.size)"; }
@@ -1136,6 +1152,13 @@ QEJ=$(curl -s -X POST $B/api/share/$QK/export | j 'd["job"]')
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QK/export/$QEJ)" 200 "whole-album export job via the album key"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QPK/export/$QEJ)" 404 "person link can't read a whole-album export job"
 chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QPK/export/$QEJ/zip)" 404 "…nor download its zip"
+QOJ=$(curl -s -X POST "$B/api/share/$QK/export?src=orig&$PLAIN" | j 'd["job"]')
+curl -s -o $TMP/qorig.zip $B/api/share/$QK/export/$QOJ/zip
+chk "$(zipls $TMP/qorig.zip | $PY -c "import sys,ast; print(sorted(h for _, h in ast.literal_eval(sys.stdin.read())))")" "$(curl -s $B/api/share/$QK | j 'sorted(p["id"] for p in d["photos"])')" "originals only, several photos: every original once, no edited versions"
+chk "$(curl -s -o /dev/null -w '%{http_code}' $B/api/share/$QPK/export/$QOJ/zip)" 404 "person link can't download the whole-album originals zip"
+QPOJ=$(curl -s -X POST "$B/api/share/$QPK/export?src=orig&$PLAIN" | j 'd["job"]')
+curl -s -o $TMP/qporig.zip $B/api/share/$QPK/export/$QPOJ/zip
+chk "$(zipls $TMP/qporig.zip | $PY -c "import sys,ast; print([h for _, h in ast.literal_eval(sys.stdin.read())])")" "['$QP']" "originals only via a person link: just their own photos"
 
 echo "— QA 補測：容量與狀態"
 chk "$(curl -s $B/healthz | j '(d["ok"], type(d["free_gb"]).__name__)')" "(True, 'float')" "healthz without token"

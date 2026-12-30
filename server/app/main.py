@@ -2411,9 +2411,10 @@ def _export_load(con, key: str, job: str):
 def export_start(key: str, min_stars: int = 0, src: str = "edit", size: str = "original", aspect: str = "original",
                  frame: str = "none", lens: str = "1", date: str = "1"):
     """開打包工作（JPG：原圖＋調色版 _edit.jpg／只有修容的 _retouch.jpg）。同樣的照片和版本拿到同一個 job。
-    有給輸出設定（size／aspect／frame，見 shape.py）：每張只放一個檔，照設定裁、加框、縮（src=edit 用編輯後的、orig 用原圖）"""
+    有給輸出設定（size／aspect／frame，見 shape.py）：每張只放一個檔，照設定裁、加框、縮（src=edit 用編輯後的、orig 用原圖）。
+    src=orig 而設定都是預設：只放原檔，一個 byte 都不動（不帶 src 或 src=edit 才是原檔＋編輯版）"""
     opts = shape_params(src, size, aspect, frame, lens, date)
-    orig_only = src == "orig" and not opts.plain
+    orig_only = src == "orig"
     with db() as con:
         a, visible, _ = share_view(con, key)
         rows = con.execute(f"SELECT * FROM photos WHERE album_id=? {ORDER}", (a["id"],)).fetchall()
