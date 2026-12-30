@@ -1638,7 +1638,9 @@
 
   let current = null;     // 一次只開一個
 
-  function open({ key, photo, vendor, onChange }) {
+  /** onChange(commit)：這張照片現在用的那一筆換了（null 是原圖）。onSaveFailed({ conflict })：存檔或還原送出後人就離開了，結果沒存成功。
+      兩個都可能在面板關掉之後才叫 */
+  function open({ key, photo, vendor, onChange, onSaveFailed }) {
     if (current) return;
     const api = `/api/share/${key}/retouch/${photo.id}`;
     const S = {
@@ -1651,6 +1653,8 @@
       tab: 1, showLog: false,      // 面板現在在哪個分頁（0 是一鍵美顏）；是不是在看紀錄
       head: null, parent: null, commits: [], preview: null, logOpen: null,     // logOpen：紀錄裡點開的是哪一筆
       boxes: {},            // 紀錄裡出現過的臉 → 位置
+      sending: null,        // 存檔或還原送出去、還沒回來時：每張臉送出當時的數值。和它不同的才是「存檔途中又改的」
+      leaving: null,        // 正在存的時候按了返回：問要不要離開的那個框
     };
     current = S;
 
@@ -1794,6 +1798,8 @@
       return null;
     };
     const dirtyFaces = () => S.faces.filter(isDirty);
+    /** 送出之後又改過的臉（sent：S.sending 那一份） */
+    const changedSince = (sent) => S.faces.filter((f) => !sameParams(f.params, sent.get(f)));
     const ordered = () => [...S.faces].sort((a, b) => (a.box[0] + a.box[2]) - (b.box[0] + b.box[2]));
     /** 「臉 N」：照片上由左到右數。紀錄裡的臉可能已經被重設、id 對不上了，就用它當時的位置找 */
     const faceLabel = (id) => {
@@ -2273,9 +2279,14 @@
       return lm;
     }
 
-    /** 套用伺服器上的最新狀態。keepMine：我正在改、還沒存的臉不要蓋掉（存的時候伺服器會合併，撞到再問） */
-    function applyRemote(data, keepMine) {
-      const mine = keepMine ? dirtyFaces() : [], known = data.landmarks || {};
+    /** 告訴返圖頁這張照片現在用哪一筆 */
+    const publish = (data) => onChange(Object.keys(data.state || {}).length ? data.head : null);
+
+    /** 套用伺服器上的最新狀態。keepMine：我正在改、還沒存的臉不要蓋掉（存的時候伺服器會合併，撞到再問）。
+        sent：這是我自己剛存好的結果，存檔途中又改過的臉留著現在的數值，底稿換成剛存好的那份 */
+    function applyRemote(data, keepMine, sent = null) {
+      const mine = sent ? changedSince(sent) : keepMine ? dirtyFaces() : [], known = data.landmarks || {};
+      let behind = false;       // 留著的臉裡，有沒有底稿還是舊的（別人也動過）：有就不能把 parent 往前推，下次存檔才比得出撞到
       S.sent = new Set(Object.keys(known));      // 伺服器上已經有特徵點的臉
       S.head = data.head; S.commits = data.commits || [];
       for (const c of S.commits) Object.assign(S.boxes, c.boxes);
@@ -2283,15 +2294,15 @@
       for (const f of S.faces) {
         // 別人第一次修這張臉時取的 id 和我的不一樣：位置重疊就是同一張，改用伺服器上的 id
         const id = f.id in remote ? f.id : Object.keys(remote).find((k) => !S.faces.some((x) => x.id === k) && iou(remote[k].box, f.box) > 0.4);
-        if (mine.includes(f)) { delete remote[id]; continue; }
-        const r = id ? remote[id] : null;
+        const r = id ? remote[id] : null, keep = mine.includes(f);
+        if (keep && !(sent && sameParams(sent.get(f), r && r.params))) { behind = true; delete remote[id]; continue; }
         if (r) {
           if (S.sel === f.id) S.sel = id;
           f.id = id; f.saved = r; f.by = r.by || "";
           if (!f.lm) f.lm = unflatten(known[id]);
           delete remote[id];
         } else { f.saved = null; f.by = ""; }
-        fromSaved(f);
+        if (!keep) fromSaved(f);
       }
       for (const [id, r] of Object.entries(remote)) {     // 我這邊沒找到、別人手動加的臉
         const f = { id, lm: unflatten(known[id]), box: r.box, saved: r, by: r.by || "" };
@@ -2299,8 +2310,8 @@
         S.faces.push(f);
         if (!f.lm) locate(id);        // 舊紀錄沒存特徵點：照位置補找一次
       }
-      if (!mine.length) S.parent = S.head;
-      onChange(Object.keys(data.state || {}).length ? S.head : null);
+      if (!behind) S.parent = S.head;
+      publish(data);
       remesh(); refresh();
       backfill();
     }
@@ -2351,6 +2362,28 @@
       return null;
     }
 
+    /** 存檔和還原共用：送出去、等伺服器回，回 { ok, status, data, sent }。
+        等的時候人離開了就不碰畫面，只把結果交給返圖頁（伺服器存了，頁面就要跟上；沒存成功也要讓人知道），回 null */
+    async function send(url, body, label) {
+      const sent = S.sending = new Map(S.faces.map((f) => [f, { ...f.params }]));
+      S.busy = true; setStatus(label); refresh();
+      let r;
+      try { r = await post(url, body); } catch { r = { status: 0, data: {} }; }
+      S.busy = false; S.sending = null;
+      const ok = r.status === 200 && !!r.data.head;
+      if (S.alive) return { ...r, ok, sent };
+      if (ok) publish(r.data);
+      else if (onSaveFailed) onSaveFailed({ conflict: r.status === 409 });
+      return null;
+    }
+    /** 存好或沒存成功時，「正在儲存，要離開嗎」的框還開著：存好了就照他要的離開，沒存成功就收掉框、留在面板裡 */
+    function settleLeaving(ok) {
+      const box = S.leaving; S.leaving = null;
+      if (!box || !box.isConnected || dialog.hidden) return;        // 他按了取消，或現在開著的是別的框
+      dialog.hidden = true;
+      if (ok) close();
+    }
+
     async function commit(force) {
       const dirty = dirtyFaces();
       if (!dirty.length || S.busy) return;
@@ -2360,16 +2393,13 @@
       for (const f of dirty) faces[f.id] = edited(f) ? { box: f.box, params: f.params, prims: f.prims, body: f.bprims, shapes: f.shapes, layers: f.layers } : null;
       const landmarks = {};
       for (const f of dirty) if (edited(f) && f.lm && f.lm.length === LANDMARKS) landmarks[f.id] = flatten(f.lm);
-      S.busy = true; setStatus(t("儲存中…")); refresh();
-      try {
-        const used = dirty.find((f) => f.preset), note = used ? t("一鍵美顏：{name}", { name: t(used.preset.name) }) : "";
-        const { status: code, data } = await post(api, { parent: S.parent, author: name, message: msgIn.value.trim() || note, faces, landmarks, force: !!force });
-        if (!S.alive) return;
-        S.busy = false;
-        if (code === 200) { msgIn.value = ""; applyRemote(data, false); toast(t("已儲存")); }
-        else if (code === 409 && data.conflicts) conflict(data);
-        else { toast(data.detail || t("儲存失敗，再試一次")); refresh(); }
-      } catch { S.busy = false; toast(t("儲存失敗，再試一次")); refresh(); }
+      const used = dirty.find((f) => f.preset), note = used ? t("一鍵美顏：{name}", { name: t(used.preset.name) }) : "";
+      const r = await send(api, { parent: S.parent, author: name, message: msgIn.value.trim() || note, faces, landmarks, force: !!force }, t("儲存中…"));
+      if (!r) return;
+      if (r.ok) { msgIn.value = ""; applyRemote(r.data, false, r.sent); toast(t("已儲存")); }
+      else if (r.status !== 409 || !r.data.conflicts) { toast(r.data.detail || t("儲存失敗，再試一次")); refresh(); }
+      settleLeaving(r.ok);
+      if (r.status === 409 && r.data.conflicts) conflict(r.data);
     }
 
     /** 我改的臉在這段時間也被別人改了：讓使用者選用誰的 */
@@ -2418,14 +2448,11 @@
       const name = author(() => restore(id, sure));
       if (!name) return;
       if (!sure && dirtyFaces().length) { ask(t("還沒儲存的修改會不見，確定要還原？"), t("還原到這版"), () => restore(id, true)); return; }
-      S.busy = true; setStatus(t("還原中…")); refresh();
-      try {
-        const { status: code, data } = await post(`${api}/restore`, { commit: id, author: name });
-        if (!S.alive) return;
-        S.busy = false;
-        if (code === 200) { S.preview = null; applyRemote(data, false); toast(t("已還原")); }
-        else { toast(data.detail || t("還原失敗，再試一次")); refresh(); }
-      } catch { S.busy = false; toast(t("還原失敗，再試一次")); refresh(); }
+      const r = await send(`${api}/restore`, { commit: id, author: name }, t("還原中…"));
+      if (!r) return;
+      if (r.ok) { S.preview = null; applyRemote(r.data, false); toast(t("已還原")); }
+      else { toast(r.data.detail || t("還原失敗，再試一次")); refresh(); }
+      settleLeaving(r.ok);
     }
 
     async function poll() {
@@ -2533,7 +2560,12 @@
     onMaskReady = () => { if (S.alive) { S.painted.clear(); remesh(); } };      // 別人存的身體遮罩解碼好了：重畫
 
     function close(sure = false) {
-      if (sure !== true && dirtyFaces().length) { ask(t("還沒儲存的修改會不見，確定離開？"), t("離開"), () => close(true)); return; }
+      if (sure !== true) {
+        // 正在存的時候，已經送出去的不算沒存；送出之後又改的才會不見
+        const lost = S.sending ? changedSince(S.sending) : dirtyFaces();
+        if (lost.length) { ask(t("還沒儲存的修改會不見，確定離開？"), t("離開"), () => close(true)); return; }
+        if (S.busy) { ask(t("正在儲存。現在離開也會存完，沒存成功會在相簿頁告訴你。"), t("離開"), () => close(true)); S.leaving = dialog.firstChild; return; }
+      }
       S.alive = false; current = null; onMaskReady = null;
       clearInterval(pollTimer);
       observer.disconnect();
